@@ -337,8 +337,14 @@ endif()
 ## COMPILER FEATURES
 ################################################################################
 
+if(SDB_BUILD_IRESEARCH_ONLY)
+    set(SDB_SUPPORTED_COMPILER_IDS Clang AppleClang)
+else()
+    set(SDB_SUPPORTED_COMPILER_IDS Clang)
+endif()
+
 if(
-    NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
+    NOT CMAKE_CXX_COMPILER_ID IN_LIST SDB_SUPPORTED_COMPILER_IDS
     OR CMAKE_CXX_COMPILER_VERSION VERSION_LESS "16.0"
 )
     message(
@@ -408,6 +414,9 @@ set(USE_IPO
     CACHE STRING
     "Use interprocedural optimization: ON, OFF or AUTO"
 )
+if(SDB_BUILD_IRESEARCH_ONLY AND APPLE)
+    set(USE_IPO OFF CACHE STRING "" FORCE)
+endif()
 set_property(CACHE USE_IPO PROPERTY STRINGS AUTO ON OFF)
 
 set(IPO_ENABLED OFF)

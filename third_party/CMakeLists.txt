@@ -383,24 +383,29 @@ endif()
 add_library(sdb_blas INTERFACE)
 add_library(sdb::blas ALIAS sdb_blas)
 
-sdb_update_module(${GIT_EXECUTABLE} "OpenBLAS" ${CMAKE_CURRENT_SOURCE_DIR} "README.md")
-set(USE_THREAD 0 CACHE BOOL "" FORCE)
-set(USE_OPENMP 0 CACHE BOOL "" FORCE)
-set(USE_LOCKING 1 CACHE BOOL "" FORCE)
-set(NO_WARMUP 1 CACHE BOOL "" FORCE)
-set(NO_AFFINITY 1 CACHE BOOL "" FORCE)
-set(NO_LAPACK 1 CACHE BOOL "" FORCE)
-set(BUILD_SINGLE 1 CACHE BOOL "" FORCE) # only sgemm_ is ever called; drops DOUBLE/COMPLEX/COMPLEX16
-set(NO_CBLAS 1 CACHE BOOL "" FORCE) # only the Fortran-ABI sgemm_ is called, never cblas_sgemm
-set(CMAKE_Fortran_COMPILER NOTFOUND CACHE FILEPATH "" FORCE)
-set(DYNAMIC_ARCH OFF CACHE BOOL "" FORCE)
-if(ARCH_AARCH64)
-    set(TARGET ARMV8 CACHE STRING "" FORCE)
-elseif(ARCH_AMD64)
-    set(TARGET HASWELL CACHE STRING "" FORCE)
+if(SDB_BUILD_IRESEARCH_ONLY AND APPLE)
+    find_library(SDB_ACCELERATE_FRAMEWORK Accelerate REQUIRED)
+    target_link_libraries(sdb_blas INTERFACE ${SDB_ACCELERATE_FRAMEWORK})
+else()
+    sdb_update_module(${GIT_EXECUTABLE} "OpenBLAS" ${CMAKE_CURRENT_SOURCE_DIR} "README.md")
+    set(USE_THREAD 0 CACHE BOOL "" FORCE)
+    set(USE_OPENMP 0 CACHE BOOL "" FORCE)
+    set(USE_LOCKING 1 CACHE BOOL "" FORCE)
+    set(NO_WARMUP 1 CACHE BOOL "" FORCE)
+    set(NO_AFFINITY 1 CACHE BOOL "" FORCE)
+    set(NO_LAPACK 1 CACHE BOOL "" FORCE)
+    set(BUILD_SINGLE 1 CACHE BOOL "" FORCE) # only sgemm_ is ever called; drops DOUBLE/COMPLEX/COMPLEX16
+    set(NO_CBLAS 1 CACHE BOOL "" FORCE) # only the Fortran-ABI sgemm_ is called, never cblas_sgemm
+    set(CMAKE_Fortran_COMPILER NOTFOUND CACHE FILEPATH "" FORCE)
+    set(DYNAMIC_ARCH OFF CACHE BOOL "" FORCE)
+    if(ARCH_AARCH64)
+        set(TARGET ARMV8 CACHE STRING "" FORCE)
+    elseif(ARCH_AMD64)
+        set(TARGET HASWELL CACHE STRING "" FORCE)
+    endif()
+    add_subdirectory(OpenBLAS)
+    target_link_libraries(sdb_blas INTERFACE openblas)
 endif()
-add_subdirectory(OpenBLAS)
-target_link_libraries(sdb_blas INTERFACE openblas)
 
 ################################################################################
 ### faiss library
@@ -418,6 +423,9 @@ set(FAISS_LIB "${FAISS_LIB}" CACHE INTERNAL "faiss target to link" FORCE)
 
 sdb_update_module(${GIT_EXECUTABLE} "faiss" ${CMAKE_CURRENT_SOURCE_DIR} "README.md")
 set(FAISS_ENABLE_GPU OFF CACHE BOOL "" FORCE)
+if(SDB_BUILD_IRESEARCH_ONLY AND APPLE)
+    set(FAISS_ENABLE_METAL OFF CACHE BOOL "" FORCE)
+endif()
 set(FAISS_ENABLE_PYTHON OFF CACHE BOOL "" FORCE)
 set(FAISS_ENABLE_EXTRAS OFF CACHE BOOL "" FORCE)
 add_subdirectory(faiss)
@@ -734,6 +742,13 @@ endif()
 include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/simdutf/include)
 
 add_subdirectory(duckdb)
+
+if(SDB_BUILD_IRESEARCH_ONLY AND APPLE)
+    target_compile_definitions(
+        duckdb_main
+        PRIVATE SERENEDB_ALLOW_UNSUPPORTED_MACOS
+    )
+endif()
 
 if(NOT SDB_BUILD_IRESEARCH_ONLY)
     target_compile_definitions(

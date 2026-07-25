@@ -55,8 +55,9 @@ void BytesViewInput::ReadData(uint64_t offset, byte_type* b,
 uint32_t BytesViewInput::Checksum(uint64_t offset) const {
   Crc32c crc;
 
-  crc.process_bytes(_pos,
-                    std::min((_pos - _data.data()) + offset, _data.size()));
+  crc.process_bytes(
+    _pos, static_cast<size_t>(std::min<uint64_t>(
+            (_pos - _data.data()) + offset, _data.size())));
 
   return crc.checksum();
 }
