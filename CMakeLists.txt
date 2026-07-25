@@ -42,9 +42,20 @@ option(
     "build the embeddable IResearch target without SereneDB"
     OFF
 )
+set(
+    SDB_IRESEARCH_CONSUMER_DIR
+    ""
+    CACHE PATH
+    "optional external CMake directory linked against iresearch::embedded"
+)
 
 if(SDB_BUILD_IRESEARCH_ONLY)
     set(SDB_IOURING OFF CACHE BOOL "" FORCE)
+elseif(SDB_IRESEARCH_CONSUMER_DIR)
+    message(
+        FATAL_ERROR
+        "SDB_IRESEARCH_CONSUMER_DIR requires SDB_BUILD_IRESEARCH_ONLY=ON"
+    )
 endif()
 
 find_package(Git 1.5.3 REQUIRED)
@@ -880,6 +891,12 @@ else()
 endif()
 
 add_subdirectory(libs)
+if(SDB_IRESEARCH_CONSUMER_DIR)
+    add_subdirectory(
+        "${SDB_IRESEARCH_CONSUMER_DIR}"
+        "${CMAKE_BINARY_DIR}/iresearch-consumer"
+    )
+endif()
 if(NOT SDB_BUILD_IRESEARCH_ONLY)
     add_subdirectory(server)
     add_subdirectory(tests)
