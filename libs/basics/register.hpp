@@ -24,7 +24,9 @@
 
 #include <absl/container/node_hash_map.h>
 #include <absl/strings/str_cat.h>
+#ifndef _WIN32
 #include <dlfcn.h>
+#endif
 
 #include <memory>
 #include <mutex>
@@ -98,6 +100,16 @@ class GenericRegister : public Singleton<RegisterType> {
   virtual entry_type load_entry_from_so(const key_type& key) const {
     const auto file = key_to_filename(key);
 
+#ifdef _WIN32
+    // Loading entries from shared objects is not wired up on Windows. Every
+    // format and analyzer this build uses is linked in statically and resolves
+    // before reaching here, so report the miss rather than pretending to load.
+    SDB_ERROR(IRESEARCH,
+              absl::StrCat("loading entries from shared objects is not "
+                           "supported on this platform, requested: ",
+                           file));
+    return entry_type();
+#else
     void* handle = ::dlopen(file.c_str(), RTLD_LAZY | RTLD_LOCAL);
 
     if (nullptr == handle) {
@@ -131,6 +143,7 @@ class GenericRegister : public Singleton<RegisterType> {
     }
 
     return *entry;
+#endif
   }
 
   // Should convert key to corresponded shared object file name

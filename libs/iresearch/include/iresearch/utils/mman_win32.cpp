@@ -29,6 +29,7 @@
 #include <io.h>
 #include <windows.h>
 
+#include "basics/log.h"  // SDB_ERROR and the IRESEARCH topic
 #include "basics/shared.hpp"
 
 namespace {
