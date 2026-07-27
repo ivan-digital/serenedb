@@ -614,8 +614,9 @@ bool FSDirectory::rename(std::string_view src, std::string_view dst) noexcept {
   const bool r = file_utils::Move(src_path.c_str(), dst_path.c_str());
   if (!r) {
     // ToStr: paths are wide on Windows, which StrCat does not accept.
-    SDB_ERROR(IRESEARCH, "Unable to move file: '", ToStr(src_path.c_str()),
-              "' to '", ToStr(dst_path.c_str()), "', error: ", GET_ERROR());
+    SDB_ERROR(IRESEARCH, "Unable to move file: '",
+              file_utils::ToStr(src_path.c_str()), "' to '",
+              file_utils::ToStr(dst_path.c_str()), "', error: ", GET_ERROR());
   }
   return r;
 }
