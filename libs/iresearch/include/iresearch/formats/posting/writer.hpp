@@ -20,6 +20,8 @@
 
 #pragma once
 
+#include <memory>  // std::to_address
+
 #include "basics/containers/bitset.hpp"
 #include "iresearch/analysis/token_attributes.hpp"
 #include "iresearch/formats/format_utils.hpp"
@@ -543,7 +545,10 @@ class PostingsWriterImpl final : public PostingsWriterBase {
 template<typename FormatTraits>
 void PostingsWriterImpl<FormatTraits>::FlushTailDoc() {
   auto* doc = _doc.docs.data();
-  const auto tail = std::distance(doc, _doc.doc.base());
+  // to_address rather than .base(): the latter exists on libc++'s span
+  // iterator but is not part of the standard interface, so it is absent from
+  // the Microsoft one.
+  const auto tail = std::distance(doc, std::to_address(_doc.doc));
   SDB_ASSERT(tail != 0);
   FormatTraits::WriteTailDelta(tail, *_doc_out, doc, _doc.block_last, _buf);
   if (_features.HasFrequency()) {

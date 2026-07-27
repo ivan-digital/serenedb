@@ -187,9 +187,9 @@ class ConjunctionScore : public ScoreOperator {
     auto source = _sources.begin();
     auto end = _sources.end();
 
-    source->Score<OuterType>(res, n);
+    source->template Score<OuterType>(res, n);
     for (++source; source != end; ++source) {
-      source->Score<InnerType>(res, n);
+      source->template Score<InnerType>(res, n);
     }
   }
 
@@ -198,9 +198,9 @@ class ConjunctionScore : public ScoreOperator {
     auto source = _sources.begin();
     auto end = _sources.end();
 
-    source->ScoreBlock<OuterType>(res);
+    source->template ScoreBlock<OuterType>(res);
     for (++source; source != end; ++source) {
-      source->ScoreBlock<InnerType>(res);
+      source->template ScoreBlock<InnerType>(res);
     }
   }
 

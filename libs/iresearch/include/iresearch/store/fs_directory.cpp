@@ -296,7 +296,8 @@ class FsIndexInput : public BufferedIndexInput {
     byte_type buf[sizeof _buf];
 
     for (auto pos = begin; pos < end;) {
-      const auto to_read = std::min(end - pos, sizeof buf);
+      const auto to_read =
+        static_cast<size_t>(std::min<uint64_t>(end - pos, sizeof buf));
       pos += const_cast<FsIndexInput*>(this)->ReadInternal(buf, to_read);
       crc.process_bytes(buf, to_read);
     }
@@ -612,8 +613,10 @@ bool FSDirectory::rename(std::string_view src, std::string_view dst) noexcept {
   const auto dst_path = _dir / dst;
   const bool r = file_utils::Move(src_path.c_str(), dst_path.c_str());
   if (!r) {
-    SDB_ERROR(IRESEARCH, "Unable to move file: '", src_path.c_str(), "' to '",
-              dst_path.c_str(), "', error: ", GET_ERROR());
+    // ToStr: paths are wide on Windows, which StrCat does not accept.
+    SDB_ERROR(IRESEARCH, "Unable to move file: '",
+              file_utils::ToStr(src_path.c_str()), "' to '",
+              file_utils::ToStr(dst_path.c_str()), "', error: ", GET_ERROR());
   }
   return r;
 }

@@ -32,6 +32,9 @@ static YY_BUFFER_STATE current_buffer = nullptr;
 %option nounput
 %option noinput
 %option bison-bridge
+/* The scanner only ever reads from strings, so it never needs isatty/fileno —
+ * which is also what keeps unistd.h out of the generated file on Windows. */
+%option never-interactive
 
 DIGIT       [0-9]
 ALPHA       [a-zA-Z_]
@@ -62,7 +65,7 @@ ESCAPED     \\[+\-&|!(){}[\]^"~*?:\\/]
 
 {DIGIT}+"."{DIGIT}+         {
                               yylval->fnum = std::strtof(yytext, nullptr);
-                              return FLOAT;
+                              return FLOAT_LITERAL;
                             }
 
 {DIGIT}+                    {

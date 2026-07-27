@@ -31,7 +31,11 @@
 #error C++ is required
 #endif
 
-#if defined(_MSC_VER) || defined(__CYGWIN__)
+// clang-cl defines _MSC_VER but is still clang: it accepts the GNU attribute
+// spellings below, and needs them. IRS_FORCE_INLINE is applied to lambdas as
+// well as functions, where `inline __forceinline` cannot appear — `inline` is a
+// declaration specifier and a lambda declarator takes only attributes.
+#if (defined(_MSC_VER) && !defined(__clang__)) || defined(__CYGWIN__)
 #if defined(_MSC_VER) && _MSC_VER < 1920
 #error "compiler is not supported"
 #endif

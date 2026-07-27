@@ -188,7 +188,7 @@ void LockFileDeleter::operator()(void* handle) const {
 
 static bool Exists(const path_char_t* file) {
 #ifdef _WIN32
-  return TRUE == ::PathFileExists(file);
+  return TRUE == ::PathFileExistsW(file);
 #else
   return 0 == access(file, F_OK);
 #endif
@@ -316,8 +316,8 @@ constexpr int CREATE_FILE_TRIES = 3;
 
 }  // namespace
 
-bool verify_lock_file(const path_char_t* file) {
-  if (!exists(file)) {
+bool VerifyLockFile(const path_char_t* file) {
+  if (!Exists(file)) {
     return false;  // not locked
   }
 
@@ -352,7 +352,7 @@ bool verify_lock_file(const path_char_t* file) {
 
   // check hostname
   const size_t len = strlen(buf);
-  if (!is_same_hostname(buf, len)) {
+  if (!IsSameHostname(buf, len)) {
     SDB_INFO(IRESEARCH, "Index locked by another host, hostname: '",
              std::string_view{buf, len}, "', file: '", ToStr(file), "'");
     return true;  // locked
@@ -360,7 +360,7 @@ bool verify_lock_file(const path_char_t* file) {
 
   // check pid
   const char* pid = buf + len + 1;
-  if (is_valid_pid(pid)) {
+  if (IsValidPid(pid)) {
     SDB_INFO(IRESEARCH, "Index locked by another process, PID: '", pid,
              "', file: '", ToStr(file), "'");
     return true;  // locked
@@ -369,7 +369,7 @@ bool verify_lock_file(const path_char_t* file) {
   return false;  // not locked
 }
 
-lock_handle_t create_lock_file(const path_char_t* file) {
+lock_handle_t CreateLockFile(const path_char_t* file) {
   HANDLE fd = INVALID_HANDLE_VALUE;
   // windows has a deferred deletion and with rapid locking/unlocking same lock
   // file could fail to be created so we try several times
@@ -402,20 +402,20 @@ lock_handle_t create_lock_file(const path_char_t* file) {
   char buf[256];
 
   // write hostname to lock file
-  if (const int err = get_host_name(buf, sizeof buf - 1)) {
+  if (const int err = GetHostName(buf, sizeof buf - 1)) {
     SDB_ERROR(IRESEARCH, "Unable to get hostname, error: ", err);
     return nullptr;
   }
 
-  if (!file_utils::write(fd, buf, strlen(buf) + 1)) {  // include terminate 0
+  if (!file_utils::Write(fd, buf, strlen(buf) + 1)) {  // include terminate 0
     SDB_ERROR(IRESEARCH, "Unable to write lock file: '", ToStr(file),
               "', error: ", GET_ERROR());
     return nullptr;
   }
 
   // write PID to lock file
-  const size_t size = sprintf(buf, "%d", get_pid());
-  if (!file_utils::write(fd, buf, size)) {
+  const size_t size = sprintf(buf, "%d", GetPid());
+  if (!file_utils::Write(fd, buf, size)) {
     SDB_ERROR(IRESEARCH, "Unable to write lock file: '", ToStr(file),
               "', error: ", GET_ERROR());
     return nullptr;
@@ -431,7 +431,7 @@ lock_handle_t create_lock_file(const path_char_t* file) {
   return handle;
 }
 
-bool file_sync(const path_char_t* file) noexcept {
+bool FileSync(const path_char_t* file) noexcept {
   HANDLE handle =
     ::CreateFileW(file, GENERIC_WRITE, FILE_SHARE_WRITE | FILE_SHARE_READ, NULL,
                   OPEN_EXISTING, 0, NULL);
@@ -804,7 +804,7 @@ handle_t Open(void* file, OpenMode mode, int advice) noexcept {
 
   if (length < size) {
     path[length] = '\0';
-    return open(path, mode, advice);
+    return Open(path, mode, advice);
   }
 
   SDB_WARN(IRESEARCH, "Required file path buffer size of ", length + 1,
@@ -819,13 +819,13 @@ handle_t Open(void* file, OpenMode mode, int advice) noexcept {
 
   if (length && length < buf_size) {
     buf[length] = '\0';
-    return open(buf.get(), mode, advice);
+    return Open(buf.get(), mode, advice);
   }
 
   SDB_ERROR(IRESEARCH,
-   "Failed to get filename from file handle, inconsistent length "
-                 "detected, first ",
-                 buf_size, " then ", length + 1));  // +1 for \0
+            "Failed to get filename from file handle, inconsistent length "
+            "detected, first ",
+            buf_size, " then ", length + 1);  // +1 for \0
 
   return nullptr;
 #elif defined(__APPLE__)
@@ -835,7 +835,7 @@ handle_t Open(void* file, OpenMode mode, int advice) noexcept {
   // file descriptor being dup()'ed therefore try to get the original file name
   // from the existing descriptor and reopen it
   // FIXME TODO assume that the file has not moved and was not deleted
-  auto fd = handle_cast(file);
+  auto fd = HANDLE_CAST(file);
   char path[MAXPATHLEN + 1];  // F_GETPATH requires a buffer of size at least
                               // MAXPATHLEN, +1 for \0
 
@@ -845,7 +845,7 @@ handle_t Open(void* file, OpenMode mode, int advice) noexcept {
     return nullptr;
   }
 
-  return open(path, mode, advice);
+  return Open(path, mode, advice);
 #else
   // posix approach is to open the original file via the file descriptor link
   // under /proc/self/fd the link is guaranteed to point to the original inode
@@ -894,16 +894,14 @@ bool Mkdir(const path_char_t* path, bool create_new) noexcept {
   }
 
 #ifdef _WIN32
-  bool abs;
-
-  if (!absolute(abs, path)) {
-    return false;
-  }
+  // The former absolute() helper is gone; this is the same question it
+  // answered, and it is the condition for applying the \?\ prefix below.
+  const bool abs = std::filesystem::path(path).is_absolute();
 
   // '\\?\' cannot be used with relative paths
   if (!abs) {
     if (0 == ::CreateDirectoryW(path, nullptr)) {
-      if (GET_ERROR() != ERROR_ALREADY_EXISTS || createNew) {
+      if (GET_ERROR() != ERROR_ALREADY_EXISTS || create_new) {
         // failed to create directory  or directory exist, but we are asked to
         // perform creation
 
@@ -921,12 +919,12 @@ bool Mkdir(const path_char_t* path, bool create_new) noexcept {
   // 'path_prefix' cannot be used with paths containing a mix of native and
   // non-native path separators
   std::replace(dirname.data(), dirname.data() + dirname.size(), L'/',
-               file_path_delimiter);
+               FILE_PATH_DELIMITER);
 
   dirname = ensure_path_prefix(dirname);
 
   if (0 == ::CreateDirectoryW(dirname.c_str(), nullptr)) {
-    if (GET_ERROR() != ERROR_ALREADY_EXISTS || createNew) {
+    if (GET_ERROR() != ERROR_ALREADY_EXISTS || create_new) {
       // failed to create directory  or directory exist, but we are asked to
       // perform creation
 
@@ -1152,16 +1150,14 @@ bool Remove(const path_char_t* path) noexcept {
   }
 
 #ifdef _WIN32
-  bool abs;
-
-  if (!absolute(abs, path)) {
-    return false;
-  }
+  // The former absolute() helper is gone; this is the same question it
+  // answered, and it is the condition for applying the \?\ prefix below.
+  const bool abs = std::filesystem::path(path).is_absolute();
 
   // '\\?\' cannot be used with relative paths
   if (!abs) {
     bool result;
-    auto res = exists_directory(result, path) && result
+    auto res = ExistsDirectory(result, path) && result
                  ? ::RemoveDirectoryW(path)
                  : ::DeleteFileW(path);
 
@@ -1169,12 +1165,11 @@ bool Remove(const path_char_t* path) noexcept {
       const auto system_error = GET_ERROR();
       if (ERROR_FILE_NOT_FOUND == system_error) {
         // file is just not here, so we are done actually
-        SDB_DEBUG(absl::StrCat("Failed to remove path: '", ToStr(path),
-                               "', error ", system_error));
+        SDB_DEBUG(IRESEARCH, "Failed to remove path: '", ToStr(path),
+                  "', error ", system_error);
       } else {
-        SDB_ERROR(IRESEARCH,
-                 "Failed to remove path: '", ToStr(path),
-                               "', error ", system_error));
+        SDB_ERROR(IRESEARCH, "Failed to remove path: '", ToStr(path),
+                  "', error ", system_error);
       }
       return false;
     }
@@ -1188,12 +1183,12 @@ bool Remove(const path_char_t* path) noexcept {
   // 'path_prefix' cannot be used with paths containing a mix of native and
   // non-native path separators
   std::replace(fullpath.data(), fullpath.data() + fullpath.size(), L'/',
-               file_path_delimiter);
+               FILE_PATH_DELIMITER);
 
   fullpath = ensure_path_prefix(fullpath);
 
   bool result;
-  auto res = exists_directory(result, path) && result
+  auto res = ExistsDirectory(result, path) && result
                ? ::RemoveDirectoryW(fullpath.c_str())
                : ::DeleteFileW(fullpath.c_str());
 
@@ -1201,12 +1196,11 @@ bool Remove(const path_char_t* path) noexcept {
     const auto system_error = GET_ERROR();
     if (ERROR_FILE_NOT_FOUND == system_error) {
       // file is just not here, so we are done actually
-      SDB_DEBUG(absl::StrCat("Failed to remove path: '", ToStr(path),
-                             "', error ", system_error));
+      SDB_DEBUG(IRESEARCH, "Failed to remove path: '", ToStr(path),
+                "', error ", system_error);
     } else {
-      SDB_ERROR(IRESEARCH,
-               "Failed to remove path: '", ToStr(path),
-                             "', error ", system_error));
+      SDB_ERROR(IRESEARCH, "Failed to remove path: '", ToStr(path),
+                "', error ", system_error);
     }
 
     return false;
@@ -1232,11 +1226,9 @@ bool Remove(const path_char_t* path) noexcept {
 
 bool SetCwd(const path_char_t* path) noexcept {
 #ifdef _WIN32
-  bool abs;
-
-  if (!absolute(abs, path)) {
-    return false;
-  }
+  // The former absolute() helper is gone; this is the same question it
+  // answered, and it is the condition for applying the \?\ prefix below.
+  const bool abs = std::filesystem::path(path).is_absolute();
 
   // '\\?\' cannot be used with relative paths
   if (!abs) {
@@ -1249,7 +1241,7 @@ bool SetCwd(const path_char_t* path) noexcept {
   // 'path_prefix' cannot be used with paths containing a mix of native and
   // non-native path separators
   std::replace(fullpath.data(), fullpath.data() + fullpath.size(), L'/',
-               file_path_delimiter);
+               FILE_PATH_DELIMITER);
   fullpath = ensure_path_prefix(fullpath);
 
   return 0 != SetCurrentDirectory(fullpath.c_str());

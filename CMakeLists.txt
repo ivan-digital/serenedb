@@ -37,6 +37,27 @@ option(AUTO_UPDATE_MODULES "automatically update git modules" ON)
 
 option(SDB_IOURING "allow to use iouring" ON)
 
+option(
+    SDB_BUILD_IRESEARCH_ONLY
+    "build the embeddable IResearch target without SereneDB"
+    OFF
+)
+set(
+    SDB_IRESEARCH_CONSUMER_DIR
+    ""
+    CACHE PATH
+    "optional external CMake directory linked against iresearch::embedded"
+)
+
+if(SDB_BUILD_IRESEARCH_ONLY)
+    set(SDB_IOURING OFF CACHE BOOL "" FORCE)
+elseif(SDB_IRESEARCH_CONSUMER_DIR)
+    message(
+        FATAL_ERROR
+        "SDB_IRESEARCH_CONSUMER_DIR requires SDB_BUILD_IRESEARCH_ONLY=ON"
+    )
+endif()
+
 find_package(Git 1.5.3 REQUIRED)
 
 # ------------------------------------------------------------------------------
@@ -327,8 +348,18 @@ endif()
 ## COMPILER FEATURES
 ################################################################################
 
+# Windows builds with clang-cl, which reports itself as Clang, so the existing
+# requirement covers it. Microsoft's own compiler is deliberately not accepted:
+# this tree relies on clang extensions it does not implement, notably the
+# unguarded __uint128_t in the vendored Abseil.
+if(SDB_BUILD_IRESEARCH_ONLY)
+    set(SDB_SUPPORTED_COMPILER_IDS Clang AppleClang)
+else()
+    set(SDB_SUPPORTED_COMPILER_IDS Clang)
+endif()
+
 if(
-    NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
+    NOT CMAKE_CXX_COMPILER_ID IN_LIST SDB_SUPPORTED_COMPILER_IDS
     OR CMAKE_CXX_COMPILER_VERSION VERSION_LESS "16.0"
 )
     message(
@@ -337,7 +368,14 @@ if(
     )
 endif()
 
-set(CMAKE_CXX_STANDARD 26 CACHE STRING "" FORCE)
+if(MSVC)
+    # Reached when clang-cl targets the MSVC ABI, where the standard library is
+    # Microsoft's rather than the libc++ built below. Its C++26 support lags
+    # clang's, so Windows stays on 23.
+    set(CMAKE_CXX_STANDARD 23 CACHE STRING "" FORCE)
+else()
+    set(CMAKE_CXX_STANDARD 26 CACHE STRING "" FORCE)
+endif()
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
@@ -398,6 +436,9 @@ set(USE_IPO
     CACHE STRING
     "Use interprocedural optimization: ON, OFF or AUTO"
 )
+if(SDB_BUILD_IRESEARCH_ONLY AND (APPLE OR MSVC))
+    set(USE_IPO OFF CACHE STRING "" FORCE)
+endif()
 set_property(CACHE USE_IPO PROPERTY STRINGS AUTO ON OFF)
 
 set(IPO_ENABLED OFF)
@@ -480,25 +521,80 @@ endfunction()
 
 function(add_compile_warnings_flags)
     if(USE_FAIL_ON_WARNINGS)
-        add_compile_options(-Werror)
+        if(MSVC)
+            # The Windows port is not warning-clean yet: clang-cl ignores
+            # [[no_unique_address]] under the MSVC ABI, and the vendored openfst
+            # and basics sources trip -Wparentheses and -Wmissing-braces. Left
+            # off deliberately so those stay visible as warnings rather than
+            # blocking the build, and so they are not silenced individually.
+        else()
+            add_compile_options(-Werror)
+        endif()
     endif()
 endfunction()
 
 # compiler options
-set(EXTRA_FLAGS "-Wall -Wextra -Wthread-safety -Wdeprecated")
-set(EXTRA_FLAGS "${EXTRA_FLAGS} -Wno-unused-parameter")
-set(EXTRA_FLAGS "${EXTRA_FLAGS} ${ARCHITECTURE_OPTIMIZATIONS}")
+if(MSVC)
+    # The clang flags below have no MSVC spelling, so this is the equivalent
+    # baseline rather than a translation. /W3 stands in for -Wall -Wextra: MSVC's
+    # own /Wall includes system-header noise that cannot be silenced per-header.
+    set(EXTRA_FLAGS "/W3 ${ARCHITECTURE_OPTIMIZATIONS}")
+    # /utf-8 makes MSVC read sources and emit literals as UTF-8, which the
+    # IResearch analyzers depend on; /bigobj is required because several of its
+    # translation units exceed the default section limit; NOMINMAX keeps
+    # windows.h from redefining std::min and std::max.
+    set(EXTRA_FLAGS
+        "${EXTRA_FLAGS} /utf-8 /bigobj /permissive- /Zc:__cplusplus /EHsc"
+    )
+    # No WIN32_LEAN_AND_MEAN: it drops winioctl.h and parts of winnt.h that
+    # DuckDB's local file system needs, such as FSCTL_SET_SPARSE and DELETE.
+    # _USE_MATH_DEFINES: the Microsoft <math.h> only defines M_LN2 and friends
+    # when asked, and the vendored openfst expects them.
+    #
+    # UNICODE/_UNICODE: path_char_t is wchar_t here, and the basics file
+    # utilities call the generic-text Win32 entry points (CreateFile, TCHAR,
+    # GetCurrentDirectory) that resolve to the wide variants only when these are
+    # defined. Without them those calls bind to the ANSI forms and reject the
+    # wide strings they are handed.
+    set(EXTRA_FLAGS
+        "${EXTRA_FLAGS} /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /D_USE_MATH_DEFINES"
+    )
+    set(EXTRA_FLAGS "${EXTRA_FLAGS} /DUNICODE /D_UNICODE")
+    # DuckDB is embedded here, but on Windows its API macro defaults to
+    # __declspec(dllimport) unless told otherwise, which is both wrong for a
+    # static build and rejected outright by clang when it lands on a deleted
+    # function. This is DuckDB's own switch for the case. Elsewhere the macro is
+    # already empty, so nothing changes off Windows.
+    set(EXTRA_FLAGS "${EXTRA_FLAGS} /DDUCKDB_STATIC_BUILD")
+    # openfst reaches for dlfcn.h to load FST types at run time. Nothing here
+    # does that — the stemmers are linked in statically — and this is the switch
+    # openfst provides to say so.
+    set(EXTRA_FLAGS "${EXTRA_FLAGS} /DFST_NO_DYNAMIC_LINKING")
+    # The Flex-generated lexer includes unistd.h unless told not to; this is the
+    # option Flex documents for exactly that.
+    set(EXTRA_FLAGS "${EXTRA_FLAGS} /DYY_NO_UNISTD_H")
+    set(EXTRA_C_FLAGS "")
+    set(EXTRA_CXX_FLAGS "/wd4996")
+else()
+    set(EXTRA_FLAGS "-Wall -Wextra -Wthread-safety -Wdeprecated")
+    set(EXTRA_FLAGS "${EXTRA_FLAGS} -Wno-unused-parameter")
+    set(EXTRA_FLAGS "${EXTRA_FLAGS} ${ARCHITECTURE_OPTIMIZATIONS}")
 
-set(EXTRA_C_FLAGS "")
-# TODO(mbkkt) add -Wheader-hygiene -Wignored-base-class-qualifiers
-set(EXTRA_CXX_FLAGS "-Wsuggest-override -Wsuggest-destructor-override")
-set(EXTRA_CXX_FLAGS
-    "${EXTRA_CXX_FLAGS} -Wno-missing-designated-field-initializers -Wno-deprecated-declarations -Wno-deprecated-copy-with-dtor"
-)
-set(EXTRA_CXX_FLAGS
-    "${EXTRA_CXX_FLAGS} -fsized-deallocation -fstrict-vtable-pointers"
-)
-if(IPO_ENABLED)
+    set(EXTRA_C_FLAGS "")
+    # TODO(mbkkt) add -Wheader-hygiene -Wignored-base-class-qualifiers
+    set(EXTRA_CXX_FLAGS "-Wsuggest-override -Wsuggest-destructor-override")
+    set(EXTRA_CXX_FLAGS
+        "${EXTRA_CXX_FLAGS} -Wno-missing-designated-field-initializers -Wno-deprecated-declarations -Wno-deprecated-copy-with-dtor"
+    )
+    set(EXTRA_CXX_FLAGS
+        "${EXTRA_CXX_FLAGS} -fsized-deallocation -fstrict-vtable-pointers"
+    )
+endif()
+if(IPO_ENABLED AND MSVC)
+    # /GL with /LTCG is the MSVC equivalent, but it is not enabled here: the
+    # only MSVC configuration is the IResearch consumer, which turns IPO off.
+    message(FATAL_ERROR "Interprocedural optimization is not wired up for MSVC")
+elseif(IPO_ENABLED)
     add_definitions("-DSERENEDB_USE_IPO=1")
     # TODO(mbkkt) Try to apply -fsplit-lto-unit, -flo=full -fbasic-block-sections=all
     # -fexperimental-relative-c++-abi-vtables, -fassume-unique-vtables -fvirtual-function-elimination
@@ -563,6 +659,9 @@ endif()
 # the base flags from CMAKE_C_FLAGS with build type-specific flags in
 # CMAKE_C_FLAGS_${CMAKE_BUILD_TYPE}.
 # there is no need to repeat the base flags in the build-type specific flags!
+# These are clang spellings. MSVC keeps CMake's own per-configuration defaults
+# instead, which already express the same intent as /Od, /O2, /Zi and /RTC1.
+if(NOT MSVC)
 set(CMAKE_C_FLAGS_DEBUG
     "-O0 ${FULL_FRAME_INFO} ${DEBUG_INFO_FLAGS}"
     CACHE INTERNAL
@@ -609,6 +708,7 @@ set(CMAKE_CXX_FLAGS_RELWITHDEBINFO
     CACHE INTERNAL
     "C++ release with debug info flags"
 )
+endif()
 
 # put together the final flags
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${EXTRA_FLAGS} ${EXTRA_C_FLAGS}")
@@ -617,6 +717,10 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${EXTRA_FLAGS} ${EXTRA_CXX_FLAGS}")
 ################################################################################
 ## Runtime
 ################################################################################
+if(
+    NOT SDB_BUILD_IRESEARCH_ONLY
+    OR CMAKE_SYSTEM_NAME STREQUAL "Linux"
+)
 option(STATIC_EXECUTABLES "produce static executables" OFF)
 
 execute_process(
@@ -671,10 +775,17 @@ if(NOT "${SDB_SANITIZE}" STREQUAL "")
     endif()
 endif()
 
-add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-nostdinc++>)
-add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-nostdlib++>)
+# Everywhere else SereneDB replaces the platform C++ library with the libc++ it
+# builds from third_party/llvm-project. MSVC can neither accept these driver
+# flags nor compile those runtimes, so the MSVC configuration uses the Microsoft
+# standard library instead. This is the reason MSVC is limited to the embedded
+# IResearch consumer: the server build depends on that libc++.
+if(NOT MSVC)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-nostdinc++>)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-nostdlib++>)
 
-include(Runtime)
+    include(Runtime)
+endif()
 
 if(NOT "${SDB_SANITIZE}" STREQUAL "")
     # if will be some strange link error just enable this
@@ -746,6 +857,7 @@ else()
         $<BUILD_LOCAL_INTERFACE:cxx_static>
     )
 endif()
+endif()
 
 ################################################################################
 ## VTUNE Symbols for profiling our build.
@@ -811,6 +923,7 @@ include(SereneDBInstall)
 # If "make clean" removes these files, afterwards neither "make" nor "cmake" work any more.
 set_directory_properties(PROPERTIES CLEAN_NO_CUSTOM "On")
 
+if(NOT SDB_BUILD_IRESEARCH_ONLY)
 set(EXIT_CODE_FILES libs/basics/exitcodes.h js/common/bootstrap/exitcodes.js)
 
 set(EXIT_CODE_FILES_GEN)
@@ -842,16 +955,29 @@ foreach(m IN LISTS EXIT_CODE_FILES)
 endforeach()
 
 add_custom_target(exitcodefiles ALL DEPENDS ${EXIT_CODE_FILES_GEN})
+endif()
 
 ################################################################################
 ## SUB-PROJECTS
 ################################################################################
 
-list(INSERT SYSTEM_LIBRARIES 0 ${OPENSSL_LIBRARIES} ${CMAKE_THREAD_LIBS_INIT})
+if(SDB_BUILD_IRESEARCH_ONLY)
+    list(APPEND SYSTEM_LIBRARIES Threads::Threads)
+else()
+    list(INSERT SYSTEM_LIBRARIES 0 ${OPENSSL_LIBRARIES} ${CMAKE_THREAD_LIBS_INIT})
+endif()
 
 add_subdirectory(libs)
-add_subdirectory(server)
-add_subdirectory(tests)
+if(SDB_IRESEARCH_CONSUMER_DIR)
+    add_subdirectory(
+        "${SDB_IRESEARCH_CONSUMER_DIR}"
+        "${CMAKE_BINARY_DIR}/iresearch-consumer"
+    )
+endif()
+if(NOT SDB_BUILD_IRESEARCH_ONLY)
+    add_subdirectory(server)
+    add_subdirectory(tests)
+endif()
 
 add_custom_target(packages DEPENDS ${PACKAGES_LIST})
 
@@ -866,4 +992,6 @@ add_custom_target(
 
 message(STATUS "building for git revision: ${SERENEDB_BUILD_REPOSITORY}")
 
-add_custom_target(serenedb DEPENDS serened)
+if(NOT SDB_BUILD_IRESEARCH_ONLY)
+    add_custom_target(serenedb DEPENDS serened)
+endif()

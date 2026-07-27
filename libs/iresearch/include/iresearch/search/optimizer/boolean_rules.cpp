@@ -445,7 +445,10 @@ bool OrAllFoldRule::Apply(Filter::ptr& slot, const OptimizeContext& ctx) {
   EraseAllDocs(node);
   auto& children = node.mutable_filters();
   children.emplace_back(node.MakeAllDocsFilter(all_boost));
-  const size_t new_min_match = std::max(min_match - (all_count - 1), 1UL);
+  // size_t{1} rather than 1UL: unsigned long is 32 bits on Windows, so it does
+  // not match size_t there and leaves std::max with two different types.
+  const size_t new_min_match =
+    std::max(min_match - (all_count - 1), size_t{1});
   auto replacement = MakeBoolean<Or>(std::move(children), node.merge_type());
   replacement->min_match_count(new_min_match);
   replacement->boost(node.Boost());

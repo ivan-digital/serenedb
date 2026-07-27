@@ -539,6 +539,15 @@ static YY_BUFFER_STATE current_buffer = nullptr;
  * The user has a chance to override it with an option.
  */
 #include <unistd.h>
+#else
+/* Without unistd.h the generated scanner still calls isatty and fileno to
+ * decide whether input is interactive. Windows spells both with an underscore.
+ */
+#ifdef _WIN32
+#include <io.h>
+#define isatty _isatty
+#define fileno _fileno
+#endif
 #endif
 
 #ifndef YY_EXTRA_TYPE
@@ -879,7 +888,7 @@ case 17:
 YY_RULE_SETUP
 {
                               yylval->fnum = std::strtof(yytext, nullptr);
-                              return FLOAT;
+                              return FLOAT_LITERAL;
                             }
 	YY_BREAK
 case 18:

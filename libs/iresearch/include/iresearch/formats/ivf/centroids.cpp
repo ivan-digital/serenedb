@@ -361,7 +361,12 @@ CentroidsTree CentroidsTree::Deserialize(IndexInput& in, uint64_t byte_size) {
   const size_t n_total_pos = static_cast<size_t>(in.Position());
   const size_t n_total = static_cast<size_t>(in.ReadI64());
   in.Seek(n_total_pos);
-  auto nodes = CentroidsNode::Deserialize(in, level, head.d, {0}, {n_total});
+  // Named arrays rather than braced lists: building a std::span straight from
+  // an initializer list is P2447, which the Microsoft standard library does not
+  // implement.
+  const std::array<size_t, 1> starts{0};
+  const std::array<size_t, 1> sizes{n_total};
+  auto nodes = CentroidsNode::Deserialize(in, level, head.d, starts, sizes);
   auto node = std::move(nodes.front());
   const size_t next_level_offset = static_cast<size_t>(in.Position());
   return {std::move(head), std::move(node), next_level_offset};

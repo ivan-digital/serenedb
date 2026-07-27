@@ -20,7 +20,12 @@
 
 #include "basics/log.h"
 
+#ifdef _WIN32
+#include <io.h>     // _write
+#include <stdio.h>  // _fileno
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -64,7 +69,15 @@ void LogCrash(std::string_view message) noexcept {
   append(message);
   buf[pos++] = '\n';
   // write(2) is async-signal-safe (POSIX.1-2017 Section 2.4.3).
+#ifdef _WIN32
+  // _write is the unbuffered equivalent. Windows makes no async-signal-safety
+  // promise, but this keeps the same direct, non-allocating path to stderr
+  // rather than routing a fatal message through buffered stdio.
+  [[maybe_unused]] int unused =
+    _write(_fileno(stderr), buf, static_cast<unsigned int>(pos));
+#else
   [[maybe_unused]] ssize_t unused = ::write(STDERR_FILENO, buf, pos);
+#endif
 }
 
 }  // namespace sdb::log

@@ -110,7 +110,16 @@ class ConcurrentStack : private util::Noncopyable {
   }
 
   std::atomic<ConcurrentNode> _head{};
-  static_assert(sizeof(_head) == alignof(std::atomic<ConcurrentNode>));
+  // Confirms the packed, naturally aligned layout a double-width compare and
+  // exchange needs, on the platforms that actually provide one. The Microsoft
+  // standard library has no lock-free atomic for a type this wide: it returns a
+  // 32-byte object guarding the value with a lock. The stack is still correct
+  // there — the lock makes the exchange atomic, and the version counter still
+  // rules out ABA — but it is not lock-free, so the layout requirement does not
+  // apply and asserting it would only fail. Restoring lock-freedom on Windows
+  // means driving the exchange with _InterlockedCompareExchange128 directly.
+  static_assert(!std::atomic<ConcurrentNode>::is_always_lock_free ||
+                sizeof(_head) == alignof(std::atomic<ConcurrentNode>));
 };
 
 // Represents a control object of unbounded_object_pool

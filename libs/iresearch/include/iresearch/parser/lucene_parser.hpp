@@ -84,7 +84,7 @@ struct StringSpan {
     WILDCARD = 263,                /* WILDCARD  */
     STAR = 264,                    /* STAR  */
     NUMBER = 265,                  /* NUMBER  */
-    FLOAT = 266,                   /* FLOAT  */
+    FLOAT_LITERAL = 266,                   /* FLOAT  */
     AND = 267,                     /* AND  */
     OR = 268,                      /* OR  */
     NOT = 269,                     /* NOT  */
