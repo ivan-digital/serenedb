@@ -61,7 +61,7 @@ void yyerror(sdb::ParserContext& ctx, const char *s);
 
 %token <sv> TERM PHRASE REGEX PREFIX SUFFIX WILDCARD STAR
 %token <num> NUMBER
-%token <fnum> FLOAT
+%token <fnum> FLOAT_LITERAL
 %token AND OR NOT TO
 %token LPAREN RPAREN LBRACKET RBRACKET LBRACE RBRACE
 %token COLON CARET TILDE PLUS MINUS
@@ -112,7 +112,7 @@ term_expr:
 boosted_expr:
     modified_term
     | modified_term CARET NUMBER    { $1->boost(static_cast<float>($3)); }
-    | modified_term CARET FLOAT     { $1->boost($3); }
+    | modified_term CARET FLOAT_LITERAL     { $1->boost($3); }
     ;
 
 modified_term:

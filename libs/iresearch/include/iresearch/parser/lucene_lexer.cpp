@@ -879,7 +879,7 @@ case 17:
 YY_RULE_SETUP
 {
                               yylval->fnum = std::strtof(yytext, nullptr);
-                              return FLOAT;
+                              return FLOAT_LITERAL;
                             }
 	YY_BREAK
 case 18:

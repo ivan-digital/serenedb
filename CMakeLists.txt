@@ -570,6 +570,9 @@ if(MSVC)
     # does that — the stemmers are linked in statically — and this is the switch
     # openfst provides to say so.
     set(EXTRA_FLAGS "${EXTRA_FLAGS} /DFST_NO_DYNAMIC_LINKING")
+    # The Flex-generated lexer includes unistd.h unless told not to; this is the
+    # option Flex documents for exactly that.
+    set(EXTRA_FLAGS "${EXTRA_FLAGS} /DYY_NO_UNISTD_H")
     set(EXTRA_C_FLAGS "")
     set(EXTRA_CXX_FLAGS "/wd4996")
 else()

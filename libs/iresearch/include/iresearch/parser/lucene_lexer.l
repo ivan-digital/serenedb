@@ -62,7 +62,7 @@ ESCAPED     \\[+\-&|!(){}[\]^"~*?:\\/]
 
 {DIGIT}+"."{DIGIT}+         {
                               yylval->fnum = std::strtof(yytext, nullptr);
-                              return FLOAT;
+                              return FLOAT_LITERAL;
                             }
 
 {DIGIT}+                    {

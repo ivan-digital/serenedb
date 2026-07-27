@@ -39,6 +39,10 @@
 #include <variant>
 
 #define BOOST_PFR_USE_STD_MAKE_INTEGRAL_SEQUENCE 1
+// Boost.PFR enables its loophole-based reflection by default wherever the
+// compiler tolerates it, including clang-cl. The assertions below require it
+// off, so ask for that rather than only checking afterwards.
+#define BOOST_PFR_USE_LOOPHOLE 0
 #include <boost/pfr.hpp>
 #include <boost/pfr/detail/for_each_field.hpp>
 #include <boost/pfr/tuple_size.hpp>
