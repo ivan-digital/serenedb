@@ -16,7 +16,7 @@
 	shallow = true
 [submodule "third_party/abseil-cpp"]
 	path = third_party/abseil-cpp
-	url = https://github.com/serenedb/abseil-cpp.git
+	url = https://github.com/ivan-digital/abseil-cpp.git
 	shallow = true
 [submodule "third_party/s2geometry"]
 	path = third_party/s2geometry
@@ -76,7 +76,7 @@
 	shallow = true
 [submodule "third_party/faiss"]
 	path = third_party/faiss
-	url = https://github.com/serenedb/faiss.git
+	url = https://github.com/ivan-digital/faiss.git
 	shallow = true
 [submodule "third_party/yaclib"]
 	path = third_party/yaclib
