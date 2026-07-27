@@ -2,9 +2,14 @@
 # External Projects used by SereneDB
 # ------------------------------------------------------------------------------
 
-set(CMAKE_CXX_FLAGS
-    "${CMAKE_CXX_FLAGS} -Wno-unused -Wno-sign-compare -Wno-deprecated -Wno-suggest-override -Wno-suggest-destructor-override -Wno-missing-field-initializers"
-)
+# Vendored dependencies are not held to SereneDB's warning level. MSVC has no
+# spelling for these, and its own noisy warnings are already suppressed by the
+# /wd flags the top-level build sets.
+if(NOT MSVC)
+    set(CMAKE_CXX_FLAGS
+        "${CMAKE_CXX_FLAGS} -Wno-unused -Wno-sign-compare -Wno-deprecated -Wno-suggest-override -Wno-suggest-destructor-override -Wno-missing-field-initializers"
+    )
+endif()
 
 include(ExternalProject)
 include(UpdateModule)
@@ -429,13 +434,16 @@ endif()
 set(FAISS_ENABLE_PYTHON OFF CACHE BOOL "" FORCE)
 set(FAISS_ENABLE_EXTRAS OFF CACHE BOOL "" FORCE)
 add_subdirectory(faiss)
-target_compile_options(
-    ${FAISS_LIB}
-    PUBLIC
-        -Wno-suggest-override
-        -Wno-sign-compare
-        -Wno-suggest-destructor-override
-)
+# PUBLIC, so these reach every consumer of FAISS as well — including SearchCore.
+if(NOT MSVC)
+    target_compile_options(
+        ${FAISS_LIB}
+        PUBLIC
+            -Wno-suggest-override
+            -Wno-sign-compare
+            -Wno-suggest-destructor-override
+    )
+endif()
 
 ################################################################################
 ## snowball stemmer
@@ -626,6 +634,13 @@ endif()
 ## fmt
 ################################################################################
 
+if(MSVC)
+    # fmt enables its C++20 module library by default whenever CMake looks
+    # capable of building one, but clang-cl exposes no module dependency scanner
+    # here, so merely declaring that target fails the generate step. Nothing
+    # links it — SereneDB uses fmt::fmt — so it is left out on Windows.
+    set(FMT_MODULE OFF CACHE BOOL "" FORCE)
+endif()
 sdb_update_module(${GIT_EXECUTABLE} "fmt" ${CMAKE_CURRENT_SOURCE_DIR} "LICENSE")
 add_subdirectory(fmt)
 
