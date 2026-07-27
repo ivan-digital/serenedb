@@ -542,8 +542,10 @@ if(MSVC)
     set(EXTRA_FLAGS
         "${EXTRA_FLAGS} /utf-8 /bigobj /permissive- /Zc:__cplusplus /EHsc"
     )
+    # No WIN32_LEAN_AND_MEAN: it drops winioctl.h and parts of winnt.h that
+    # DuckDB's local file system needs, such as FSCTL_SET_SPARSE and DELETE.
     set(EXTRA_FLAGS
-        "${EXTRA_FLAGS} /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS"
+        "${EXTRA_FLAGS} /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS"
     )
     # DuckDB is embedded here, but on Windows its API macro defaults to
     # __declspec(dllimport) unless told otherwise, which is both wrong for a
