@@ -316,7 +316,7 @@ constexpr int CREATE_FILE_TRIES = 3;
 
 }  // namespace
 
-bool verify_lock_file(const path_char_t* file) {
+bool VerifyLockFile(const path_char_t* file) {
   if (!Exists(file)) {
     return false;  // not locked
   }
@@ -369,7 +369,7 @@ bool verify_lock_file(const path_char_t* file) {
   return false;  // not locked
 }
 
-lock_handle_t create_lock_file(const path_char_t* file) {
+lock_handle_t CreateLockFile(const path_char_t* file) {
   HANDLE fd = INVALID_HANDLE_VALUE;
   // windows has a deferred deletion and with rapid locking/unlocking same lock
   // file could fail to be created so we try several times
@@ -431,7 +431,7 @@ lock_handle_t create_lock_file(const path_char_t* file) {
   return handle;
 }
 
-bool file_sync(const path_char_t* file) noexcept {
+bool FileSync(const path_char_t* file) noexcept {
   HANDLE handle =
     ::CreateFileW(file, GENERIC_WRITE, FILE_SHARE_WRITE | FILE_SHARE_READ, NULL,
                   OPEN_EXISTING, 0, NULL);
