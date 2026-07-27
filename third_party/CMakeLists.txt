@@ -449,6 +449,12 @@ endif()
 ## snowball stemmer
 ################################################################################
 
+# Look for Perl before deciding it is missing. Without this the check below runs
+# while PERL_FOUND is still undefined, so the fallback always won and Snowball's
+# module table was "generated" by echo — an empty modules.h that only surfaced
+# as a confusing missing-header error much later in the build.
+find_package(Perl)
+
 if(NOT PERL_FOUND)
     set(PERL_FOUND TRUE) # suppress error for Perl not-found
 

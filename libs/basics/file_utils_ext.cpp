@@ -804,7 +804,7 @@ handle_t Open(void* file, OpenMode mode, int advice) noexcept {
 
   if (length < size) {
     path[length] = '\0';
-    return open(path, mode, advice);
+    return Open(path, mode, advice);
   }
 
   SDB_WARN(IRESEARCH, "Required file path buffer size of ", length + 1,
@@ -819,13 +819,13 @@ handle_t Open(void* file, OpenMode mode, int advice) noexcept {
 
   if (length && length < buf_size) {
     buf[length] = '\0';
-    return open(buf.get(), mode, advice);
+    return Open(buf.get(), mode, advice);
   }
 
   SDB_ERROR(IRESEARCH,
-   "Failed to get filename from file handle, inconsistent length "
-                 "detected, first ",
-                 buf_size, " then ", length + 1));  // +1 for \0
+            "Failed to get filename from file handle, inconsistent length "
+            "detected, first ",
+            buf_size, " then ", length + 1);  // +1 for \0
 
   return nullptr;
 #elif defined(__APPLE__)
@@ -894,16 +894,14 @@ bool Mkdir(const path_char_t* path, bool create_new) noexcept {
   }
 
 #ifdef _WIN32
-  bool abs;
-
-  if (!absolute(abs, path)) {
-    return false;
-  }
+  // The former absolute() helper is gone; this is the same question it
+  // answered, and it is the condition for applying the \?\ prefix below.
+  const bool abs = std::filesystem::path(path).is_absolute();
 
   // '\\?\' cannot be used with relative paths
   if (!abs) {
     if (0 == ::CreateDirectoryW(path, nullptr)) {
-      if (GET_ERROR() != ERROR_ALREADY_EXISTS || createNew) {
+      if (GET_ERROR() != ERROR_ALREADY_EXISTS || create_new) {
         // failed to create directory  or directory exist, but we are asked to
         // perform creation
 
@@ -921,12 +919,12 @@ bool Mkdir(const path_char_t* path, bool create_new) noexcept {
   // 'path_prefix' cannot be used with paths containing a mix of native and
   // non-native path separators
   std::replace(dirname.data(), dirname.data() + dirname.size(), L'/',
-               file_path_delimiter);
+               FILE_PATH_DELIMITER);
 
   dirname = ensure_path_prefix(dirname);
 
   if (0 == ::CreateDirectoryW(dirname.c_str(), nullptr)) {
-    if (GET_ERROR() != ERROR_ALREADY_EXISTS || createNew) {
+    if (GET_ERROR() != ERROR_ALREADY_EXISTS || create_new) {
       // failed to create directory  or directory exist, but we are asked to
       // perform creation
 
@@ -1152,16 +1150,14 @@ bool Remove(const path_char_t* path) noexcept {
   }
 
 #ifdef _WIN32
-  bool abs;
-
-  if (!absolute(abs, path)) {
-    return false;
-  }
+  // The former absolute() helper is gone; this is the same question it
+  // answered, and it is the condition for applying the \?\ prefix below.
+  const bool abs = std::filesystem::path(path).is_absolute();
 
   // '\\?\' cannot be used with relative paths
   if (!abs) {
     bool result;
-    auto res = exists_directory(result, path) && result
+    auto res = ExistsDirectory(result, path) && result
                  ? ::RemoveDirectoryW(path)
                  : ::DeleteFileW(path);
 
@@ -1169,12 +1165,11 @@ bool Remove(const path_char_t* path) noexcept {
       const auto system_error = GET_ERROR();
       if (ERROR_FILE_NOT_FOUND == system_error) {
         // file is just not here, so we are done actually
-        SDB_DEBUG(absl::StrCat("Failed to remove path: '", ToStr(path),
-                               "', error ", system_error));
+        SDB_DEBUG(IRESEARCH, "Failed to remove path: '", ToStr(path),
+                  "', error ", system_error);
       } else {
-        SDB_ERROR(IRESEARCH,
-                 "Failed to remove path: '", ToStr(path),
-                               "', error ", system_error));
+        SDB_ERROR(IRESEARCH, "Failed to remove path: '", ToStr(path),
+                  "', error ", system_error);
       }
       return false;
     }
@@ -1188,12 +1183,12 @@ bool Remove(const path_char_t* path) noexcept {
   // 'path_prefix' cannot be used with paths containing a mix of native and
   // non-native path separators
   std::replace(fullpath.data(), fullpath.data() + fullpath.size(), L'/',
-               file_path_delimiter);
+               FILE_PATH_DELIMITER);
 
   fullpath = ensure_path_prefix(fullpath);
 
   bool result;
-  auto res = exists_directory(result, path) && result
+  auto res = ExistsDirectory(result, path) && result
                ? ::RemoveDirectoryW(fullpath.c_str())
                : ::DeleteFileW(fullpath.c_str());
 
@@ -1201,12 +1196,11 @@ bool Remove(const path_char_t* path) noexcept {
     const auto system_error = GET_ERROR();
     if (ERROR_FILE_NOT_FOUND == system_error) {
       // file is just not here, so we are done actually
-      SDB_DEBUG(absl::StrCat("Failed to remove path: '", ToStr(path),
-                             "', error ", system_error));
+      SDB_DEBUG(IRESEARCH, "Failed to remove path: '", ToStr(path),
+                "', error ", system_error);
     } else {
-      SDB_ERROR(IRESEARCH,
-               "Failed to remove path: '", ToStr(path),
-                             "', error ", system_error));
+      SDB_ERROR(IRESEARCH, "Failed to remove path: '", ToStr(path),
+                "', error ", system_error);
     }
 
     return false;
@@ -1232,11 +1226,9 @@ bool Remove(const path_char_t* path) noexcept {
 
 bool SetCwd(const path_char_t* path) noexcept {
 #ifdef _WIN32
-  bool abs;
-
-  if (!absolute(abs, path)) {
-    return false;
-  }
+  // The former absolute() helper is gone; this is the same question it
+  // answered, and it is the condition for applying the \?\ prefix below.
+  const bool abs = std::filesystem::path(path).is_absolute();
 
   // '\\?\' cannot be used with relative paths
   if (!abs) {
@@ -1249,7 +1241,7 @@ bool SetCwd(const path_char_t* path) noexcept {
   // 'path_prefix' cannot be used with paths containing a mix of native and
   // non-native path separators
   std::replace(fullpath.data(), fullpath.data() + fullpath.size(), L'/',
-               file_path_delimiter);
+               FILE_PATH_DELIMITER);
   fullpath = ensure_path_prefix(fullpath);
 
   return 0 != SetCurrentDirectory(fullpath.c_str());

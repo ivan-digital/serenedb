@@ -550,15 +550,26 @@ if(MSVC)
     # DuckDB's local file system needs, such as FSCTL_SET_SPARSE and DELETE.
     # _USE_MATH_DEFINES: the Microsoft <math.h> only defines M_LN2 and friends
     # when asked, and the vendored openfst expects them.
+    #
+    # UNICODE/_UNICODE: path_char_t is wchar_t here, and the basics file
+    # utilities call the generic-text Win32 entry points (CreateFile, TCHAR,
+    # GetCurrentDirectory) that resolve to the wide variants only when these are
+    # defined. Without them those calls bind to the ANSI forms and reject the
+    # wide strings they are handed.
     set(EXTRA_FLAGS
         "${EXTRA_FLAGS} /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /D_USE_MATH_DEFINES"
     )
+    set(EXTRA_FLAGS "${EXTRA_FLAGS} /DUNICODE /D_UNICODE")
     # DuckDB is embedded here, but on Windows its API macro defaults to
     # __declspec(dllimport) unless told otherwise, which is both wrong for a
     # static build and rejected outright by clang when it lands on a deleted
     # function. This is DuckDB's own switch for the case. Elsewhere the macro is
     # already empty, so nothing changes off Windows.
     set(EXTRA_FLAGS "${EXTRA_FLAGS} /DDUCKDB_STATIC_BUILD")
+    # openfst reaches for dlfcn.h to load FST types at run time. Nothing here
+    # does that — the stemmers are linked in statically — and this is the switch
+    # openfst provides to say so.
+    set(EXTRA_FLAGS "${EXTRA_FLAGS} /DFST_NO_DYNAMIC_LINKING")
     set(EXTRA_C_FLAGS "")
     set(EXTRA_CXX_FLAGS "/wd4996")
 else()
