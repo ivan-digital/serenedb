@@ -34,19 +34,23 @@
 #include "basics/shared.hpp"
 
 #ifdef _WIN32
-#include <io.h>  // _close
+#include <io.h>       // _close
+#include <process.h>  // _getpid
 #include <tchar.h>
-#define file_path_delimiter L'\\'
-#define file_stat_t struct _stat64
+// These spellings match the POSIX branch below. They were left in an older
+// lowercase form while the rest of the codebase moved on, which went unnoticed
+// because nothing compiled this branch.
+#define FILE_PATH_DELIMITER L'\\'
+#define FILE_STAT_T struct _stat64
 #define mode_t unsigned short
 
-#define posix_create _wcreat
-#define posix_open _wopen
-#define posix_close _close
-#define file_fstat _fstat64
-#define file_stat _wstat64
+#define POSIX_CREATE _wcreat
+#define POSIX_OPEN _wopen
+#define POSIX_CLOSE _close
+#define FILE_FSTAT _fstat64
+#define FILE_STAT _wstat64
 
-#define handle_cast(f) f
+#define HANDLE_CAST(f) f
 #define IR_WSTR(x) L##x  // cannot use _T(...) macro when _MBCS is defined
 #define IR_DEVNULL IR_WSTR("NUL:")
 
@@ -93,6 +97,12 @@
 namespace irs {
 
 using path_char_t = std::filesystem::path::value_type;
+
+#ifdef _WIN32
+// Windows has no pid_t. Process ids are DWORD there and _getpid() returns int,
+// which is what the lockfile primitives below store and compare.
+using pid_t = int;
+#endif
 
 // pid_t glue used by the lockfile primitives below + iresearch tests.
 // Inlined here so basics/process_utils.{hpp,cpp} can disappear.

@@ -188,7 +188,7 @@ void LockFileDeleter::operator()(void* handle) const {
 
 static bool Exists(const path_char_t* file) {
 #ifdef _WIN32
-  return TRUE == ::PathFileExists(file);
+  return TRUE == ::PathFileExistsW(file);
 #else
   return 0 == access(file, F_OK);
 #endif
@@ -317,7 +317,7 @@ constexpr int CREATE_FILE_TRIES = 3;
 }  // namespace
 
 bool verify_lock_file(const path_char_t* file) {
-  if (!exists(file)) {
+  if (!Exists(file)) {
     return false;  // not locked
   }
 
@@ -352,7 +352,7 @@ bool verify_lock_file(const path_char_t* file) {
 
   // check hostname
   const size_t len = strlen(buf);
-  if (!is_same_hostname(buf, len)) {
+  if (!IsSameHostname(buf, len)) {
     SDB_INFO(IRESEARCH, "Index locked by another host, hostname: '",
              std::string_view{buf, len}, "', file: '", ToStr(file), "'");
     return true;  // locked
@@ -360,7 +360,7 @@ bool verify_lock_file(const path_char_t* file) {
 
   // check pid
   const char* pid = buf + len + 1;
-  if (is_valid_pid(pid)) {
+  if (IsValidPid(pid)) {
     SDB_INFO(IRESEARCH, "Index locked by another process, PID: '", pid,
              "', file: '", ToStr(file), "'");
     return true;  // locked
@@ -402,20 +402,20 @@ lock_handle_t create_lock_file(const path_char_t* file) {
   char buf[256];
 
   // write hostname to lock file
-  if (const int err = get_host_name(buf, sizeof buf - 1)) {
+  if (const int err = GetHostName(buf, sizeof buf - 1)) {
     SDB_ERROR(IRESEARCH, "Unable to get hostname, error: ", err);
     return nullptr;
   }
 
-  if (!file_utils::write(fd, buf, strlen(buf) + 1)) {  // include terminate 0
+  if (!file_utils::Write(fd, buf, strlen(buf) + 1)) {  // include terminate 0
     SDB_ERROR(IRESEARCH, "Unable to write lock file: '", ToStr(file),
               "', error: ", GET_ERROR());
     return nullptr;
   }
 
   // write PID to lock file
-  const size_t size = sprintf(buf, "%d", get_pid());
-  if (!file_utils::write(fd, buf, size)) {
+  const size_t size = sprintf(buf, "%d", GetPid());
+  if (!file_utils::Write(fd, buf, size)) {
     SDB_ERROR(IRESEARCH, "Unable to write lock file: '", ToStr(file),
               "', error: ", GET_ERROR());
     return nullptr;
