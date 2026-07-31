@@ -278,7 +278,7 @@ if(SDB_BUILD_IRESEARCH_ONLY)
         target_compile_options(
             iresearch-embedded-static
             PRIVATE "$<$<CONFIG:Debug>:/bigobj>"
-            PRIVATE "/EHa"
+            PRIVATE "$<IF:$<CXX_COMPILER_ID:Clang>,/EHsc,/EHa>"
         )
     endif()
 
@@ -332,7 +332,7 @@ if(MSVC)
     target_compile_options(
         iresearch-static
         PRIVATE "$<$<CONFIG:Debug>:/bigobj>"
-        PRIVATE "/EHa"
+        PRIVATE "$<IF:$<CXX_COMPILER_ID:Clang>,/EHsc,/EHa>"
     )
 endif()
 
