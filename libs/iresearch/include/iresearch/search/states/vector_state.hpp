@@ -22,7 +22,7 @@
 
 #include <memory>
 
-#include "iresearch/formats/seek_cookie.hpp"
+#include "iresearch/formats/posting_meta.hpp"
 #include "iresearch/index/column_info.hpp"
 #include "iresearch/search/cost.hpp"
 #include "iresearch/types.hpp"
@@ -37,17 +37,19 @@ struct VectorState {
   explicit VectorState(IResourceManager& memory) noexcept
     : cookies{{memory}},
       pay_starts{{memory}},
+      pay_lanes{{memory}},
       cluster_counts{{memory}},
       cluster_centroids{{memory}} {}
 
   const TermReader* reader = nullptr;
   const ColumnReader* vector_column = nullptr;
-  ManagedVector<SeekCookie::ptr> cookies;
+  ManagedVector<PostingMeta> cookies;
   CostAttr::Type estimation = 0;
 
   VectorQuantization quant = VectorQuantization::None;
   uint32_t d = 0;
   ManagedVector<uint64_t> pay_starts;
+  ManagedVector<uint32_t> pay_lanes;
   ManagedVector<uint32_t> cluster_counts;
 
   std::shared_ptr<const QuantizerCodebook> codebook;

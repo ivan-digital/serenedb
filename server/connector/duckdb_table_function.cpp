@@ -229,6 +229,7 @@ duckdb::unique_ptr<duckdb::FunctionData> ViewScanBindData::Copy() const {
   auto copy = duckdb::make_uniq<ViewScanBindData>();
   CopyCommon(*this, *copy);
   copy->view = view;
+  copy->fast_path = fast_path;
   return copy;
 }
 
@@ -317,6 +318,21 @@ static duckdb::unique_ptr<duckdb::NodeStatistics> SereneDBScanCardinality(
   return bind_data->Cast<SereneDBScanBindData>().Cardinality(context);
 }
 
+std::optional<duckdb::LogicalType> GeneratedPkTypeOf(
+  const SereneDBScanBindData& bind) {
+  if (bind.IsSearchTableEntry()) {
+    return duckdb::LogicalType::ROW_TYPE;
+  }
+  if (bind.IsViewBacked() && bind.inverted_index &&
+      bind.inverted_index->GetOptions().pk_column ==
+        catalog::PkColumnKind::Has) {
+    if (const auto& fp = bind.As<ViewScanBindData>().fast_path) {
+      return fp->GeneratedPkType();
+    }
+  }
+  return std::nullopt;
+}
+
 static duckdb::virtual_column_map_t SereneDBScanGetVirtualColumns(
   duckdb::ClientContext&, duckdb::optional_ptr<duckdb::FunctionData> bind_p) {
   duckdb::virtual_column_map_t result;
@@ -326,6 +342,13 @@ static duckdb::virtual_column_map_t SereneDBScanGetVirtualColumns(
   auto& bind = bind_p->Cast<SereneDBScanBindData>();
   if (bind.table_entry) {
     result = bind.table_entry->GetVirtualColumns();
+  }
+  if (bind.IsViewBacked()) {
+    if (auto pk_type = GeneratedPkTypeOf(bind)) {
+      result.insert_or_assign(
+        kColumnIdentifierGeneratedPk,
+        duckdb::TableColumn{"generated_pk", std::move(*pk_type)});
+    }
   }
   return result;
 }
@@ -343,8 +366,8 @@ static duckdb::vector<duckdb::column_t> SereneDBScanGetRowIdColumns(
   return result;
 }
 
-bool WandEnabled(const catalog::InvertedIndex* index,
-                 const std::optional<catalog::ScorerOptions>& scorer) {
+bool ScorePruneEnabled(const catalog::InvertedIndex* index,
+                       const std::optional<catalog::ScorerOptions>& scorer) {
   if (!index) {
     return false;
   }
@@ -389,6 +412,7 @@ irs::Filter::ptr MakeVectorFilter(const VectorScorerOptions& vs,
     o->centroids_id = vs.centroids_id;
     o->postings_id = vs.postings_id;
     o->metric = vs.metric;
+    o->quant = vs.quant;
     o->radius = radius;
     o->inclusive = vs.radius_inclusive;
     o->inner = std::move(inner);
@@ -603,9 +627,9 @@ void SereneDBScanBindData::AppendSummary(
   }
   if (score_top_k) {
     // TODO(mbkkt): prunnable/etc instead of optimized?
-    // TODO(mbkkt): streaming top k also should be marked when wand enabled
+    // TODO(mbkkt): streaming top k also should be marked when pruning enabled
     std::string topk_val = absl::StrCat(*score_top_k);
-    if (WandEnabled(bind.inverted_index.get(), text_scorer)) {
+    if (ScorePruneEnabled(bind.inverted_index.get(), text_scorer)) {
       absl::StrAppend(&topk_val, ", optimized");
     }
     out.insert("Top", std::move(topk_val));
@@ -849,7 +873,7 @@ SereneDBScanToValue(duckdb::TableFunctionToStringInput& input) {
   }
   bind.AppendSummary(result);
   // Top-k enforces the floor via the collectors for any scorer; streaming
-  // only puts it to work as the text WAND threshold.
+  // only puts it to work as the text prune threshold.
   if (bind.score_static_floor > std::numeric_limits<float>::lowest() &&
       (bind.score_top_k || bind.text_scorer)) {
     result.insert("Min Score", absl::StrCat(bind.score_static_floor));
@@ -918,14 +942,14 @@ bool ScoreFloorApplies(const SereneDBScanBindData& bind) {
 // Score-column filter policy. The filter may be one predicate or an AND
 // combination (a TableFilterSet holds one filter per column). Static lower
 // bounds (`score > c` / `>= c`) are recorded as `score_static_floor`: it
-// seeds the streaming WAND threshold, the top-k collectors and the Min Score
+// seeds the streaming prune threshold, the top-k collectors and the Min Score
 // display. On the top-k collector path the scan enforces score bounds itself,
 // so those conjuncts are stripped from the filter: the dynamic TOP_N boundary
 // (the collector maintains its own) and static lower bounds where the floor
 // is the collector's raw space (ScoreFloorApplies) -- the collector starts at
 // the floor. An empty residue drops the filter from the plan entirely.
 // Everything else stays pushed and evaluated per row: on the streaming path
-// the WAND threshold only skips blocks, it enforces nothing.
+// the prune threshold only skips blocks, it enforces nothing.
 duckdb::TableFilterPushdown HandleScoreFilter(SereneDBScanBindData& bind,
                                               duckdb::TableFilter& filter) {
   auto& expr_filter =

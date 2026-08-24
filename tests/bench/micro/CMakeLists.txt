@@ -10,11 +10,14 @@ function(add_bench FILE_NAME)
     add_dependencies(serenedb-bench-micro ${NAME})
 endfunction()
 
+add_bench(bm25_byte_norm)
 add_bench(crc32c)
 add_bench(function)
 add_bench(hash_map)
 add_bench(lower_bound)
 add_bench(memory_file)
+add_bench(multi_delimited_tokenizer)
+add_bench(posting_fill_seek)
 add_bench(segmentation_stream)
 add_bench(split_by_non_alpha)
 add_bench(determinize_star)
@@ -29,13 +32,12 @@ add_bench(config_var_lookup)
 add_bench(norm_gather)
 add_bench(path_hierarchy_tokenizer)
 add_bench(regexp_vs_wildcard)
+add_bench(sloppy_phrase_vs_disjunction)
 add_bench(filter_prepare)
 add_bench(consecutive_run_length)
 add_bench(parse_query)
 add_bench(literal_lookup)
 add_bench(ci_hash)
-add_bench(ci_lower)
-add_bench(ci_fold128)
 add_bench(ci_compare)
 add_bench(socket_write)
 add_bench(duckdb_collector)
@@ -45,7 +47,12 @@ add_bench(clustering)
 add_bench(simd_base64)
 add_bench(simd_json_validate)
 add_bench(simd_utf8_validate)
-add_bench(frozen_vs_alternatives)
+
+if(ARCH_AMD64)
+    add_bench(ci_lower)
+    add_bench(ci_fold128)
+    add_bench(frozen_vs_alternatives)
+endif()
 
 # SIMD string-encoding benches: link the candidate libraries directly.
 target_link_libraries(serenedb-bench-micro-simd_base64 PRIVATE simdutf)
@@ -67,23 +74,63 @@ target_include_directories(
     PRIVATE ${CMAKE_SOURCE_DIR}/third_party/lz4/lib
 )
 
+target_compile_options(
+    serenedb-bench-micro-sloppy_phrase_vs_disjunction
+    PRIVATE -fno-lto
+)
+
+# Same relaxed FP search/bm25.cpp is built with, otherwise the kernels here
+# aren't the ones we ship.
+target_compile_options(
+    serenedb-bench-micro-bm25_byte_norm
+    PRIVATE
+        -fapprox-func
+        -fno-math-errno
+        -fassociative-math
+        -freciprocal-math
+        -fno-signed-zeros
+        -fno-trapping-math
+        -fno-rounding-math
+        -ffp-contract=fast
+)
+target_link_options(
+    serenedb-bench-micro-sloppy_phrase_vs_disjunction
+    PRIVATE -fno-lto
+)
+
 # frozen_vs_alternatives measures the boost::text frozen::set use-cases against
 # what we already vendor; needs frozen headers + the boost::text data tables.
-target_link_libraries(serenedb-bench-micro-frozen_vs_alternatives PRIVATE text)
-target_compile_definitions(
-    serenedb-bench-micro-frozen_vs_alternatives
-    PRIVATE BOOST_TEXT_DISABLE_CONCEPTS
-)
-target_include_directories(
-    serenedb-bench-micro-frozen_vs_alternatives
-    SYSTEM
-    PRIVATE ${CMAKE_SOURCE_DIR}/third_party/frozen/include
-)
+if(ARCH_AMD64)
+    target_link_libraries(
+        serenedb-bench-micro-frozen_vs_alternatives
+        PRIVATE text
+    )
+    target_compile_definitions(
+        serenedb-bench-micro-frozen_vs_alternatives
+        PRIVATE BOOST_TEXT_DISABLE_CONCEPTS
+    )
+    target_include_directories(
+        serenedb-bench-micro-frozen_vs_alternatives
+        SYSTEM
+        PRIVATE ${CMAKE_SOURCE_DIR}/third_party/frozen/include
+    )
+endif()
 
 # regexp_vs_wildcard splits UTF-8 via duckdb's vendored utf8proc + simdutf.
 target_link_libraries(serenedb-bench-micro-regexp_vs_wildcard PRIVATE simdutf)
+
 target_include_directories(
     serenedb-bench-micro-regexp_vs_wildcard
+    SYSTEM
+    PRIVATE ${CMAKE_SOURCE_DIR}/third_party/duckdb/third_party/utf8proc/include
+)
+
+target_link_libraries(
+    serenedb-bench-micro-sloppy_phrase_vs_disjunction
+    PRIVATE simdutf
+)
+target_include_directories(
+    serenedb-bench-micro-sloppy_phrase_vs_disjunction
     SYSTEM
     PRIVATE ${CMAKE_SOURCE_DIR}/third_party/duckdb/third_party/utf8proc/include
 )

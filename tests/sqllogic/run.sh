@@ -1,9 +1,27 @@
 #!/bin/bash
 
+if ((BASH_VERSINFO[0] < 4)); then
+	for _sdb_bash in /opt/homebrew/bin/bash /usr/local/bin/bash; do
+		if [[ -x $_sdb_bash ]]; then
+			exec "$_sdb_bash" "$0" "$@"
+		fi
+	done
+	echo "run.sh requires bash >= 4 (macOS ships 3.2); install via 'brew install bash'" >&2
+	exit 1
+fi
+
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
 
 : "${RESOURCES:=$(realpath "$SCRIPT_DIR/../../resources")}"
 export RESOURCES
+
+# Cross-uid container setups (the RTA composes): the server accesses
+# __TEST_DIR__ as a different uid, so everything tests create there --
+# including subdirs made by `system` commands -- must be world-writable.
+# The runner already relaxes __TEST_DIR__ itself under the same flag.
+if [[ -n "${SLT_TEST_DIR_SHARED:-}" ]]; then
+	umask 0
+fi
 
 # Local sanitizer runs: if the built serened is a sanitizer binary and the
 # matching *_OPTIONS var isn't already set, export it (with the local
@@ -80,7 +98,7 @@ declare -A defaults=(
 	[test]='./tests/sqllogic/sdb/**/*.test*'
 	[junit]='./out/sqllogic-tests'
 	[runner]="$SCRIPT_DIR/../../third_party/sqllogictest-rs"
-	[jobs]=$(nproc)
+	[jobs]=$(nproc 2>/dev/null || sysctl -n hw.logicalcpu 2>/dev/null || echo 4)
 	[debug]=false
 	[override]=false
 	[force_override]=false
@@ -114,12 +132,16 @@ validate_boolean() {
 # invocations (e.g. INT then EXIT) are no-ops on the second pass.
 MINIO_CONTAINER_NAME=""
 MINIO_LOG_FILE=""
+AZURITE_CONTAINER_NAME=""
+AZURITE_LOG_FILE=""
 ICEBERG_REST_CONTAINER_NAME=""
 ICEBERG_REST_LOG_FILE=""
 OLLAMA_CONTAINER_NAME=""
 OLLAMA_LOG_FILE=""
 POSTGRES_CONTAINER_NAME=""
 POSTGRES_LOG_FILE=""
+CLICKHOUSE_CONTAINER_NAME=""
+CLICKHOUSE_LOG_FILE=""
 TEST_NETWORK=""
 cancel_pid=""
 
@@ -143,6 +165,19 @@ cleanup_minio() {
 			docker logs "$name" >"${MINIO_LOG_FILE}" 2>&1 || true
 		fi
 		echo "Stopping MinIO container..."
+		docker rm -fv "$name" >/dev/null 2>&1 || true
+	fi
+}
+
+cleanup_azure() {
+	if [[ -n "$AZURITE_CONTAINER_NAME" ]]; then
+		local name="$AZURITE_CONTAINER_NAME"
+		AZURITE_CONTAINER_NAME=""
+		if [[ -n "$AZURITE_LOG_FILE" ]]; then
+			echo "Saving Azurite logs to ${AZURITE_LOG_FILE}..."
+			docker logs "$name" >"${AZURITE_LOG_FILE}" 2>&1 || true
+		fi
+		echo "Stopping Azurite container..."
 		docker rm -fv "$name" >/dev/null 2>&1 || true
 	fi
 }
@@ -195,12 +230,27 @@ cleanup_postgres() {
 	fi
 }
 
+cleanup_clickhouse() {
+	if [[ -n "$CLICKHOUSE_CONTAINER_NAME" ]]; then
+		local name="$CLICKHOUSE_CONTAINER_NAME"
+		CLICKHOUSE_CONTAINER_NAME=""
+		if [[ -n "$CLICKHOUSE_LOG_FILE" ]]; then
+			echo "Saving clickhouse logs to ${CLICKHOUSE_LOG_FILE}..."
+			docker logs "$name" >"${CLICKHOUSE_LOG_FILE}" 2>&1 || true
+		fi
+		echo "Stopping clickhouse container..."
+		docker rm -fv "$name" >/dev/null 2>&1 || true
+	fi
+}
+
 cleanup_all() {
 	cleanup_cancel_pid
 	cleanup_iceberg_rest
 	cleanup_ollama
 	cleanup_postgres
+	cleanup_clickhouse
 	cleanup_minio
+	cleanup_azure
 	cleanup_test_network
 }
 
@@ -213,6 +263,12 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 launch_s3() {
+	# Preset connection env (the recovery compose provides MinIO as a
+	# sibling service): nothing to launch.
+	if [[ -n "${MINIO_HOST:-}" ]]; then
+		echo "MinIO provided by the environment (host=$MINIO_HOST, port=$MINIO_PORT)."
+		return
+	fi
 	PREFIX="$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom 2>/dev/null | head -c 4)"
 	MINIO_CONTAINER_NAME="${PREFIX}-serenedb-test-minio-$$"
 	MINIO_LOG_FILE="${LOG_DIR:-/tmp}/${MINIO_CONTAINER_NAME}.log"
@@ -265,11 +321,79 @@ launch_s3() {
 	echo
 }
 
+launch_azure() {
+	local prefix
+	prefix="$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom 2>/dev/null | head -c 4)"
+	AZURITE_CONTAINER_NAME="${prefix}-serenedb-test-azurite-$$"
+	AZURITE_LOG_FILE="${LOG_DIR:-/tmp}/${AZURITE_CONTAINER_NAME}.log"
+	# Azurite's well-known devstore account (a public constant, not a secret).
+	local account="devstoreaccount1"
+	local key="Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=="
+	export AZURITE_BLOB_CONTAINER="testcont"
+
+	local host port
+	local docker_args=(-d --name "$AZURITE_CONTAINER_NAME")
+	# Compose mode: reached by container name on the shared network; local
+	# mode: default bridge + a published port.
+	if [[ -n "${COMPOSE_NETWORK:-}" ]]; then
+		docker_args+=(--network "$COMPOSE_NETWORK")
+		host="$AZURITE_CONTAINER_NAME"
+		port=10000
+	else
+		port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("",0)); print(s.getsockname()[1]); s.close()')
+		host="localhost"
+		docker_args+=(-p "${port}:10000")
+	fi
+
+	echo "Starting Azurite (host=$host, port=$port)..."
+	# --skipApiVersionCheck: the vendored Azure SDK may speak a service API
+	# version newer than the Azurite image knows.
+	docker run "${docker_args[@]}" \
+		mcr.microsoft.com/azure-storage/azurite \
+		azurite-blob --blobHost 0.0.0.0 --skipApiVersionCheck
+
+	export AZURITE_CONNECTION_STRING="DefaultEndpointsProtocol=http;AccountName=${account};AccountKey=${key};BlobEndpoint=http://${host}:${port}/${account};"
+
+	# The azure extension cannot create containers and the Azurite image ships
+	# no CLI: provision the test container with a SharedKey-signed PUT, retried
+	# while Azurite comes up (the retry loop doubles as the readiness wait).
+	echo "Creating blob container '$AZURITE_BLOB_CONTAINER'..."
+	python3 - "$host" "$port" "$account" "$key" "$AZURITE_BLOB_CONTAINER" <<'PYEOF' || exit 1
+import base64, hashlib, hmac, http.client, sys, time
+from email.utils import formatdate
+
+host, port, acc, key, cont = sys.argv[1:6]
+for _ in range(30):
+    date = formatdate(usegmt=True)
+    to_sign = (f"PUT\n\n\n\n\n\n\n\n\n\n\n\nx-ms-date:{date}\nx-ms-version:2021-08-06\n"
+               f"/{acc}/{acc}/{cont}\nrestype:container")
+    sig = base64.b64encode(hmac.new(base64.b64decode(key), to_sign.encode(), hashlib.sha256).digest()).decode()
+    try:
+        conn = http.client.HTTPConnection(host, int(port), timeout=2)
+        conn.request("PUT", f"/{acc}/{cont}?restype=container",
+                     headers={"x-ms-date": date, "x-ms-version": "2021-08-06",
+                              "Authorization": f"SharedKey {acc}:{sig}", "Content-Length": "0"})
+        status = conn.getresponse().status
+    except OSError:
+        time.sleep(1)
+        continue
+    sys.exit(0 if status in (201, 409) else f"container create failed: {status}")
+sys.exit("ERROR: Azurite failed to start within 30 seconds")
+PYEOF
+
+	echo "Azurite running (host=$host, port=$port), container '$AZURITE_BLOB_CONTAINER' created."
+	echo
+}
+
 # Launches an Apache Iceberg REST catalog (iceberg-rest-fixture) backed by
 # MinIO as the warehouse. iceberg-rest itself doesn't serve table data --
 # parquet/avro files have to live on storage both the catalog (writes) and
 # serened (reads) can reach -- so MinIO is required.
 launch_iceberg_rest() {
+	if [[ -n "${ICEBERG_REST_URL:-}" ]]; then
+		echo "iceberg-rest provided by the environment (${ICEBERG_REST_URL})."
+		return
+	fi
 	local prefix
 	prefix="$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom 2>/dev/null | head -c 4)"
 	ICEBERG_REST_CONTAINER_NAME="${prefix}-serenedb-test-iceberg-rest-$$"
@@ -325,6 +449,28 @@ launch_iceberg_rest() {
 		fi
 		sleep 1
 	done
+
+	# The TCP probe above is not enough on host-published ports: docker's
+	# userland proxy accepts the connection before the Java fixture's listener
+	# is up, so the first test's ATTACH/CREATE SERVER races it and fails with
+	# "Server returned nothing" (same trap as the ClickHouse native-protocol
+	# wait below). Require an actual catalog reply.
+	# Skipped in COMPOSE_NETWORK mode, where tests reach the container by name.
+	if [[ "$ICEBERG_REST_HOST" == "localhost" ]]; then
+		echo "Waiting for iceberg-rest to answer /v1/config on host port ${ICEBERG_REST_PORT}..."
+		for i in $(seq 1 60); do
+			if curl -sf "${ICEBERG_REST_URL}/v1/config?warehouse=${ICEBERG_WAREHOUSE}" \
+				>/dev/null 2>&1; then
+				echo "iceberg-rest catalog is answering."
+				break
+			fi
+			if [[ $i -eq 60 ]]; then
+				echo "ERROR: iceberg-rest did not answer /v1/config within 60 seconds"
+				exit 1
+			fi
+			sleep 1
+		done
+	fi
 
 	echo "iceberg-rest running (url=$ICEBERG_REST_URL)."
 	echo
@@ -439,29 +585,178 @@ launch_postgres() {
 	echo
 }
 
+# Launches a clickhouse-server container, used by tests that read a real
+# ClickHouse via the clickhouse_scanner connector (filename suffix `_chscan.`).
+# Shared read-only fixtures are piped in with `docker exec` once the server is
+# up, rather than bind-mounted into /docker-entrypoint-initdb.d: in CI this
+# script runs inside the tests container and talks to the host's docker daemon,
+# so a mount source would have to be a host path, which the container cannot
+# name. The fixtures deliberately include ClickHouse-native column types the
+# connector's write path cannot create (LowCardinality, IPv4, FixedString, plain
+# Date/DateTime), keeping read-decode coverage independent of the write path.
+# Write tests create their own tables in `default` through the connector.
+launch_clickhouse() {
+	# A harness without the docker socket (the recovery kind) supplies ClickHouse
+	# as a sibling compose service instead and points CHHOST/CHPORT at it; there is
+	# nothing for us to start in that case.
+	if [[ -n "${CHHOST:-}" && -n "${CHPORT:-}" ]]; then
+		echo "Using existing clickhouse at ${CHHOST}:${CHPORT}."
+		export CHUSER="${CHUSER:-default}"
+		return 0
+	fi
+
+	local prefix
+	prefix="$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom 2>/dev/null | head -c 4)"
+	CLICKHOUSE_CONTAINER_NAME="${prefix}-serenedb-test-clickhouse-$$"
+	CLICKHOUSE_LOG_FILE="${LOG_DIR:-/tmp}/${CLICKHOUSE_CONTAINER_NAME}.log"
+	local fixtures_sql="${SCRIPT_DIR}/fixtures/clickhouse/01_init.sql"
+	if [[ ! -f "$fixtures_sql" ]]; then
+		echo "ERROR: clickhouse fixtures missing at $fixtures_sql" >&2
+		exit 1
+	fi
+
+	local network_args=()
+	if [[ -n "${COMPOSE_NETWORK:-}" ]]; then
+		network_args=(--network "$COMPOSE_NETWORK")
+		export CHHOST="$CLICKHOUSE_CONTAINER_NAME"
+		export CHPORT=9000
+	else
+		if [[ -z "$TEST_NETWORK" ]]; then
+			TEST_NETWORK="${prefix}-serenedb-test-net-$$"
+			docker network create "$TEST_NETWORK" >/dev/null
+		fi
+		CHPORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("",0)); print(s.getsockname()[1]); s.close()')
+		network_args=(--network "$TEST_NETWORK" -p "$CHPORT:9000")
+		export CHHOST="localhost"
+		export CHPORT
+	fi
+	export CHUSER=default
+
+	echo "Starting clickhouse (host=$CHHOST, port=$CHPORT)..."
+	# CLICKHOUSE_SKIP_USER_SETUP opens the `default` user to all networks with no
+	# password (the image otherwise locks it to localhost, rejecting serened's
+	# host-side connection). Env-var auth, analogous to postgres's
+	# POSTGRES_HOST_AUTH_METHOD=trust -- no mounted config override needed.
+	docker run -d \
+		--name "$CLICKHOUSE_CONTAINER_NAME" \
+		"${network_args[@]}" \
+		-e CLICKHOUSE_SKIP_USER_SETUP=1 \
+		clickhouse/clickhouse-server:24.8
+
+	echo "Waiting for clickhouse to be ready..."
+	for i in $(seq 1 60); do
+		if docker exec "$CLICKHOUSE_CONTAINER_NAME" \
+			clickhouse-client --query "SELECT 1" >/dev/null 2>&1; then
+			echo "clickhouse is ready."
+			break
+		fi
+		if [[ $i -eq 60 ]]; then
+			echo "ERROR: clickhouse failed to start within 60 seconds"
+			exit 1
+		fi
+		sleep 1
+	done
+
+	echo "Loading clickhouse fixtures..."
+	if ! docker exec -i "$CLICKHOUSE_CONTAINER_NAME" \
+		clickhouse-client --multiquery <"$fixtures_sql"; then
+		echo "ERROR: failed to load clickhouse fixtures from $fixtures_sql" >&2
+		exit 1
+	fi
+
+	echo "Waiting for clickhouse fixtures to load..."
+	for i in $(seq 1 60); do
+		local table_count
+		table_count=$(docker exec "$CLICKHOUSE_CONTAINER_NAME" \
+			clickhouse-client --query "SELECT count() FROM system.tables WHERE database='chtest'" 2>/dev/null || echo 0)
+		if [[ "$table_count" =~ ^[0-9]+$ ]] && [[ "$table_count" -ge 3 ]]; then
+			echo "clickhouse fixtures loaded ($table_count tables)."
+			break
+		fi
+		if [[ $i -eq 60 ]]; then
+			echo "ERROR: clickhouse fixtures failed to load within 60 seconds"
+			exit 1
+		fi
+		sleep 1
+	done
+
+	# The readiness checks above run `docker exec` INSIDE the container, but tests
+	# connect from the host through the published port. A bare TCP connect isn't
+	# enough: docker's userland proxy accepts the connection before ClickHouse's
+	# external native listener is up, so the first parallel tests still race it and
+	# fail their ATTACH "after 0 ms" (the whole suite then finishes in a fraction of
+	# the usual time). Speak the native handshake and require an actual server reply.
+	# Skipped in COMPOSE_NETWORK mode, where tests reach the container by name.
+	if [[ "$CHHOST" == "localhost" ]]; then
+		echo "Waiting for clickhouse to answer the native protocol on host port ${CHPORT}..."
+		for i in $(seq 1 60); do
+			if python3 - "${CHPORT}" <<'PY' 2>/dev/null; then
+import socket, sys
+port = int(sys.argv[1])
+def uv(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7f; n >>= 7
+        out.append(b | 0x80 if n else b)
+        if not n: break
+    return bytes(out)
+def us(s):
+    b = s.encode(); return uv(len(b)) + b
+try:
+    s = socket.socket(); s.settimeout(2); s.connect(("127.0.0.1", port))
+    s.sendall(uv(0) + us("readycheck") + uv(24) + uv(8) + uv(54448) + us("default") + us("default") + us(""))
+    sys.exit(0 if s.recv(1) else 1)
+except Exception:
+    sys.exit(1)
+PY
+				echo "clickhouse native protocol is answering."
+				break
+			fi
+			if [[ $i -eq 60 ]]; then
+				echo "ERROR: clickhouse native protocol on ${CHPORT} not answering within 60 seconds"
+				exit 1
+			fi
+			sleep 1
+		done
+	fi
+
+	echo "clickhouse running (host=$CHHOST, port=$CHPORT)."
+	echo
+}
+
 launch_external() {
 	shopt -s globstar
 	local pattern test_files f
-	local needs_s3=false needs_iceberg=false needs_ollama=false needs_postgres=false
+	local needs_s3=false needs_iceberg=false needs_ollama=false needs_postgres=false needs_clickhouse=false needs_azure=false
+	local needs_iceberg_fixture=false
 	local -a misnamed=()
 	for pattern in "${tests[@]}"; do
 		test_files=$(compgen -G "$pattern" 2>/dev/null || true)
 		[[ -n "$test_files" ]] || continue
 		while IFS= read -r f; do
 			[[ -n "$f" ]] || continue
+			# The local iceberg fixture is generated, not checked in. Tests
+			# symlink ${RESOURCES}/tests/iceberg/<table>_vN and serened
+			# resolves the target; under compose run_in_docker.sh generates
+			# it on the host before the containers start.
+			if grep -qF '${RESOURCES}/tests/iceberg' "$f" 2>/dev/null; then
+				needs_iceberg_fixture=true
+			fi
 			case "$f" in
 			# A test that boots a docker-backed service (MinIO, iceberg-rest,
 			# ollama, postgres) MUST be .test_slow so --fast runs -- e.g. the
 			# package RTA, which has no docker -- exclude it. An external-service
 			# suffix on a plain .test is a mistake; fail loudly instead of
 			# letting the service launch blow up later.
-			*_s3.test | *_iceberg.test | *_ollama.test | *_pgscan.test)
+			*_s3.test | *_iceberg.test | *_ollama.test | *_pgscan.test | *_chscan.test | *_azure.test)
 				misnamed+=("$f")
 				;;
 			*_s3.test_slow) needs_s3=true ;;
+			*_azure.test_slow) needs_azure=true ;;
 			*_iceberg.test_slow) needs_iceberg=true ;;
 			*_ollama.test_slow) needs_ollama=true ;;
 			*_pgscan.test_slow) needs_postgres=true ;;
+			*_chscan.test_slow) needs_clickhouse=true ;;
 			esac
 		done <<<"$test_files"
 	done
@@ -490,8 +785,21 @@ launch_external() {
 			export ICEBERG_FIXTURES="${repo_root}/third_party/duckdb_iceberg/data/persistent"
 		fi
 	fi
+	# In compose mode run.sh executes inside the tests container, which can
+	# neither see the workspace nor docker-mount its paths (the socket is
+	# the host daemon's) -- run_in_docker.sh generates on the host instead.
+	# Generation needs the docker daemon with HOST paths: skip inside any
+	# container (compose runners get the fixture generated by run_in_docker.sh
+	# on the host before compose starts).
+	if [[ "$needs_iceberg_fixture" == "true" && -z "${COMPOSE_NETWORK:-}" &&
+		-S /var/run/docker.sock ]]; then
+		"${SCRIPT_DIR}/../../scripts/ensure_iceberg_fixture.sh"
+	fi
 	if [[ "$needs_s3" == "true" ]]; then
 		launch_s3
+	fi
+	if [[ "$needs_azure" == "true" ]]; then
+		launch_azure
 	fi
 	if [[ "$needs_iceberg" == "true" ]]; then
 		launch_iceberg_rest
@@ -501,6 +809,9 @@ launch_external() {
 	fi
 	if [[ "$needs_postgres" == "true" ]]; then
 		launch_postgres
+	fi
+	if [[ "$needs_clickhouse" == "true" ]]; then
+		launch_clickhouse
 	fi
 }
 

@@ -70,7 +70,7 @@ std::shared_ptr<const catalog::PgSqlView> FindView(
   }
   auto relation =
     snapshot.GetRelation(catalog::NoAccessCheck(), db_id, schema_name, name);
-  if (relation && relation->GetType() == catalog::ObjectType::PgSqlView) {
+  if (relation && relation->GetType() == catalog::ObjectType::View) {
     return std::static_pointer_cast<const catalog::PgSqlView>(relation);
   }
   return nullptr;
@@ -152,6 +152,9 @@ duckdb::unique_ptr<duckdb::CatalogEntry> MakeMacroEntry(
 
 bool ScanTypeAcceptsEntry(duckdb::CatalogType scan, duckdb::CatalogType entry) {
   using enum duckdb::CatalogType;
+  if (scan == TABLE_ENTRY) {
+    return entry == TABLE_ENTRY || entry == VIEW_ENTRY;
+  }
   auto group = [](duckdb::CatalogType t) {
     switch (t) {
       case SCALAR_FUNCTION_ENTRY:
@@ -246,6 +249,7 @@ TableInfoAndIndices BuildTableInfoAndIndices(
     }
     auto cd =
       duckdb::ColumnDefinition(duckdb::Identifier{col.GetName()}, col.type);
+    cd.SetCompressionType(col.compression);
     if (!col.comment.empty()) {
       cd.SetComment(duckdb::Value(col.comment));
     }
@@ -346,14 +350,15 @@ duckdb::unique_ptr<duckdb::CatalogEntry> DuckDBEntryCache::BuildTableEntry(
 }
 
 duckdb::unique_ptr<duckdb::CatalogEntry> DuckDBEntryCache::BuildIndexScanEntry(
-  duckdb::Catalog& catalog, duckdb::SchemaCatalogEntry& schema, ObjectId db_id,
+  duckdb::ClientContext& context, duckdb::Catalog& catalog,
+  duckdb::SchemaCatalogEntry& schema, ObjectId db_id,
   std::string_view schema_name, std::string_view name,
   const catalog::Index& index, const catalog::Snapshot& snapshot) {
   auto relation_obj = snapshot.GetObject(index.GetRelationId());
   if (!relation_obj) {
     return nullptr;
   }
-  if (relation_obj->GetType() == catalog::ObjectType::PgSqlView) {
+  if (relation_obj->GetType() == catalog::ObjectType::View) {
     auto view =
       std::static_pointer_cast<const catalog::PgSqlView>(relation_obj);
     const auto& vinfo = view->GetInfo();
@@ -410,8 +415,8 @@ duckdb::unique_ptr<duckdb::CatalogEntry> DuckDBEntryCache::BuildIndexScanEntry(
 }
 
 DuckDBEntryCache::EntryLookup DuckDBEntryCache::EnsureEntry(
-  duckdb::CatalogType type, duckdb::Catalog& catalog,
-  duckdb::SchemaCatalogEntry& schema, ObjectId db_id,
+  duckdb::CatalogType type, duckdb::ClientContext& context,
+  duckdb::Catalog& catalog, duckdb::SchemaCatalogEntry& schema, ObjectId db_id,
   std::string_view schema_name, std::string_view name,
   const catalog::Snapshot& snapshot) {
   {
@@ -429,8 +434,8 @@ DuckDBEntryCache::EntryLookup DuckDBEntryCache::EnsureEntry(
     }
   }
 
-  auto built =
-    BuildEntry(type, catalog, schema, db_id, schema_name, name, snapshot);
+  auto built = BuildEntry(type, context, catalog, schema, db_id, schema_name,
+                          name, snapshot);
   if (!built.entry) {
     return {};
   }
@@ -445,8 +450,9 @@ DuckDBEntryCache::EntryLookup DuckDBEntryCache::EnsureEntry(
 }
 
 void DuckDBEntryCache::ScanEntries(
-  duckdb::CatalogType type, duckdb::Catalog& catalog,
-  duckdb::SchemaCatalogEntry& entry, ObjectId database, std::string_view schema,
+  duckdb::CatalogType type, duckdb::ClientContext& context,
+  duckdb::Catalog& catalog, duckdb::SchemaCatalogEntry& entry,
+  ObjectId database, std::string_view schema,
   const std::function<void(duckdb::CatalogEntry&)>& callback,
   const catalog::Snapshot& snapshot) {
   // Visit-based scan: the fast path (everything cached) is lock-free apart
@@ -500,8 +506,8 @@ void DuckDBEntryCache::ScanEntries(
         }
       };
       if (!it->second.entry) {
-        it->second = BuildEntry(type, catalog, sc.entry, database, schema,
-                                p->GetName(), snapshot);
+        it->second = BuildEntry(type, context, catalog, sc.entry, database,
+                                schema, p->GetName(), snapshot);
       }
       if (it->second.entry &&
           ScanTypeAcceptsEntry(type, it->second.entry->type)) {
@@ -602,19 +608,21 @@ void DuckDBEntryCache::ScanEntries(
 }
 
 DuckDBEntryCache::CachedEntry DuckDBEntryCache::BuildEntry(
-  duckdb::CatalogType type, duckdb::Catalog& catalog,
-  duckdb::SchemaCatalogEntry& entry, ObjectId database, std::string_view schema,
-  std::string_view name, const catalog::Snapshot& snapshot) {
+  duckdb::CatalogType type, duckdb::ClientContext& context,
+  duckdb::Catalog& catalog, duckdb::SchemaCatalogEntry& entry,
+  ObjectId database, std::string_view schema, std::string_view name,
+  const catalog::Snapshot& snapshot) {
   std::shared_ptr<const catalog::Object> object;
-  auto built = BuildEntryObject(type, catalog, entry, database, schema, name,
-                                snapshot, object);
+  auto built = BuildEntryObject(type, context, catalog, entry, database, schema,
+                                name, snapshot, object);
   return CachedEntry{std::move(built), std::move(object)};
 }
 
 duckdb::unique_ptr<duckdb::CatalogEntry> DuckDBEntryCache::BuildEntryObject(
-  duckdb::CatalogType type, duckdb::Catalog& catalog,
-  duckdb::SchemaCatalogEntry& entry, ObjectId database, std::string_view schema,
-  std::string_view name, const catalog::Snapshot& snapshot,
+  duckdb::CatalogType type, duckdb::ClientContext& context,
+  duckdb::Catalog& catalog, duckdb::SchemaCatalogEntry& entry,
+  ObjectId database, std::string_view schema, std::string_view name,
+  const catalog::Snapshot& snapshot,
   std::shared_ptr<const catalog::Object>& object) {
   bool system = IsSystemSchema(schema);
   bool info_schema = schema == StaticStrings::kInformationSchema;
@@ -669,7 +677,7 @@ duckdb::unique_ptr<duckdb::CatalogEntry> DuckDBEntryCache::BuildEntryObject(
                                    snapshot);
           }
           return nullptr;
-        case catalog::ObjectType::PgSqlView:
+        case catalog::ObjectType::View:
           if (type == TABLE_ENTRY || type == VIEW_ENTRY) {
             return MakeViewEntry(
               catalog, entry, schema,
@@ -682,8 +690,8 @@ duckdb::unique_ptr<duckdb::CatalogEntry> DuckDBEntryCache::BuildEntryObject(
             // Index-as-table (SELECT * FROM index_name)
             const auto& index =
               basics::downCast<const catalog::Index>(*relation);
-            return BuildIndexScanEntry(catalog, entry, database, schema, name,
-                                       index, snapshot);
+            return BuildIndexScanEntry(context, catalog, entry, database,
+                                       schema, name, index, snapshot);
           }
           if (type != INDEX_ENTRY) {
             return nullptr;
@@ -709,6 +717,9 @@ duckdb::unique_ptr<duckdb::CatalogEntry> DuckDBEntryCache::BuildEntryObject(
           info->constraint_type = is_unique
                                     ? duckdb::IndexConstraintType::UNIQUE
                                     : duckdb::IndexConstraintType::NONE;
+          if (!index.Comment().empty()) {
+            info->comment = duckdb::Value(std::string{index.Comment()});
+          }
           return duckdb::make_uniq<SereneDBIndexEntry>(
             catalog, entry, *info, info->table.GetIdentifierName());
         }
@@ -768,6 +779,9 @@ duckdb::unique_ptr<duckdb::CatalogEntry> DuckDBEntryCache::BuildEntryObject(
       info.max_value = seq->Options().max_value;
       info.cycle = seq->Options().cycle;
       info.usage_count = 0;
+      if (!seq->Comment().empty()) {
+        info.comment = duckdb::Value(std::string{seq->Comment()});
+      }
       return duckdb::make_uniq<duckdb::SequenceCatalogEntry>(catalog, entry,
                                                              info);
     }

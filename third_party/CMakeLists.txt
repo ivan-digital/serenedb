@@ -609,6 +609,49 @@ set(CURL_LIBRARY CURL::libcurl CACHE INTERNAL "")
 endif()
 
 ################################################################################
+## clickhouse-cpp (submodule; compiled into our own static lib; do NOT
+## add_subdirectory its CMakeLists -- that bundles contrib/{absl,lz4,zstd}
+## and collides with ours)
+################################################################################
+
+# Only the full database consumes it (through clickhouse_scanner_extension,
+# linked in the NOT-iresearch-only branch below). The iresearch-only build
+# never clones the submodule, so an unguarded glob here found no sources and
+# the configure died on an empty target.
+if(NOT SDB_BUILD_IRESEARCH_ONLY)
+
+file(
+    GLOB_RECURSE CLICKHOUSE_CPP_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/clickhouse-cpp/clickhouse/*.cpp"
+)
+list(
+    APPEND CLICKHOUSE_CPP_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/clickhouse-cpp/contrib/cityhash/cityhash/city.cc"
+)
+
+add_library(clickhouse_cpp STATIC ${CLICKHOUSE_CPP_SOURCES})
+
+target_include_directories(
+    clickhouse_cpp
+    SYSTEM
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/clickhouse-cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/clickhouse-cpp/contrib/cityhash/cityhash"
+)
+
+target_compile_definitions(
+    clickhouse_cpp
+    PUBLIC WITH_OPENSSL=1 CH_MAP_BOOL_TO_UINT8=1
+)
+
+target_link_libraries(
+    clickhouse_cpp
+    PUBLIC lz4_static zstd::zstd absl::int128 OpenSSL::SSL OpenSSL::Crypto
+)
+
+endif()
+
+################################################################################
 ## LINK_DIRECTORIES
 ################################################################################
 
@@ -699,6 +742,27 @@ set(AWSSDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/aws-cmake" CACHE PATH "" FORCE)
 endif()
 
 ################################################################################
+## libxml2
+################################################################################
+
+sdb_update_module(${GIT_EXECUTABLE} "libxml2" ${CMAKE_CURRENT_SOURCE_DIR} "README.md")
+
+add_subdirectory(libxml2-cmake)
+
+################################################################################
+## Azure SDK (monolithic build)
+################################################################################
+
+# Consumed only by the azure duckdb extension, which the iresearch-only branch
+# excludes -- and its build wants the OpenSSL targets that branch never
+# creates, so an unguarded add_subdirectory failed the configure outright.
+if(NOT SDB_BUILD_IRESEARCH_ONLY)
+    sdb_update_module(${GIT_EXECUTABLE} "azure-sdk-for-cpp" ${CMAKE_CURRENT_SOURCE_DIR} "README.md")
+
+    add_subdirectory(azure-cmake)
+endif()
+
+################################################################################
 ## duckdb
 ################################################################################
 
@@ -731,7 +795,7 @@ set(ENABLE_UBSAN FALSE CACHE BOOL "" FORCE)
 set(ENABLE_THREAD_SANITIZER FALSE CACHE BOOL "" FORCE)
 set(EXPORT_DLL_SYMBOLS FALSE CACHE BOOL "" FORCE)
 set(DUCKDB_SKIP_INSTALL TRUE CACHE BOOL "" FORCE)
-set(LATEST_STORAGE TRUE CACHE BOOL "" FORCE)
+set(LATEST_STORAGE FALSE CACHE BOOL "" FORCE)
 # Suppress the per-extension "vcpkg.json present but VCPKG_BUILD not set" warning.
 set(VCPKG_BUILD ON CACHE BOOL "" FORCE)
 if(SDB_BUILD_IRESEARCH_ONLY)
@@ -739,7 +803,16 @@ if(SDB_BUILD_IRESEARCH_ONLY)
     set(SKIP_EXTENSIONS "core_functions;parquet" CACHE STRING "" FORCE)
 else()
     set(BUILD_EXTENSIONS
-        "core_functions;parquet;tpch;tpcds;json;httpfs;avro;iceberg;postgres_scanner;autocomplete;icu;inet"
+        "core_functions;parquet;tpch;tpcds;json;httpfs;avro;iceberg;postgres_scanner;autocomplete;icu;inet;azure"
+        CACHE STRING
+        ""
+        FORCE
+    )
+    # Extensions whose build config lives NEXT TO the extension instead of as a
+    # shim inside the duckdb fork (.github/config/extensions/): duckdb includes
+    # these files after the BUILD_EXTENSIONS list is resolved.
+    set(DUCKDB_EXTENSION_CONFIGS
+        "${CMAKE_CURRENT_SOURCE_DIR}/duckdb_clickhouse/extension_config.cmake"
         CACHE STRING
         ""
         FORCE
@@ -749,6 +822,7 @@ endif()
 sdb_update_module(${GIT_EXECUTABLE} "duckdb" ${CMAKE_CURRENT_SOURCE_DIR} "README.md")
 if(NOT SDB_BUILD_IRESEARCH_ONLY)
     sdb_update_module(${GIT_EXECUTABLE} "duckdb_httpfs" ${CMAKE_CURRENT_SOURCE_DIR} "README.md")
+    sdb_update_module(${GIT_EXECUTABLE} "duckdb_azure" ${CMAKE_CURRENT_SOURCE_DIR} "README.md")
     sdb_update_module(${GIT_EXECUTABLE} "duckdb_avro" ${CMAKE_CURRENT_SOURCE_DIR} "README.md")
     sdb_update_module(${GIT_EXECUTABLE} "duckdb_iceberg" ${CMAKE_CURRENT_SOURCE_DIR} "README.md")
     sdb_update_module(${GIT_EXECUTABLE} "duckdb_postgres" ${CMAKE_CURRENT_SOURCE_DIR} "README.md")
@@ -803,12 +877,18 @@ else()
             tpcds_extension
             json_extension
             httpfs_extension
+            azure_extension
             avro_extension
             iceberg_extension
             postgres_scanner_extension
+            clickhouse_scanner_extension
             autocomplete_extension
             icu_extension
             inet_extension
+            # SIMD string-encoding routines (base64 + UTF-8/UTF-16/Latin-1).
+            # This one PUBLIC edge propagates the simdutf include to duckdb
+            # core and to every static extension (they each link
+            # duckdb_static).
             simdutf
     )
 endif()

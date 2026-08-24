@@ -56,7 +56,6 @@
 #include "iresearch/formats/column/array_column_reader.hpp"
 #include "iresearch/formats/column/col_reader.hpp"
 #include "iresearch/formats/column/internal/gather_arms.hpp"
-#include "iresearch/formats/column/internal/overflow_string_io.hpp"
 #include "iresearch/formats/column/list_column_reader.hpp"
 #include "iresearch/formats/column/struct_column_reader.hpp"
 #include "iresearch/formats/column/variant_column_reader.hpp"
@@ -139,22 +138,18 @@ ColumnMeta DeserializeColumnMeta(duckdb::Deserializer& d) {
   ColumnMeta meta;
   meta.id = static_cast<field_id>(d.ReadProperty<uint64_t>(0, "id"));
   meta.type = d.ReadProperty<duckdb::LogicalType>(1, "type");
-  const bool is_list_like = meta.type.id() == duckdb::LogicalTypeId::LIST ||
-                            meta.type.id() == duckdb::LogicalTypeId::MAP;
-  const duckdb::LogicalType data_stats_type =
-    is_list_like ? duckdb::LogicalType::UBIGINT : meta.type;
-  const auto data_physical = meta.type.InternalType();
-  d.Set<const duckdb::LogicalType&>(data_stats_type);
+  const auto stats_physical = meta.type.InternalType();
+  d.Set<const duckdb::LogicalType&>(meta.type);
   d.ReadList(
     2, "data", [&](duckdb::Deserializer::List& list, duckdb::idx_t /*j*/) {
       list.ReadObject([&](duckdb::Deserializer& so) {
-        meta.data.push_back(DeserializeColumnBlockMeta(so, data_physical));
+        meta.data.push_back(DeserializeColumnBlockMeta(so, stats_physical));
       });
     });
   d.Unset<const duckdb::LogicalType>();
-  const duckdb::LogicalType validity_type{duckdb::LogicalTypeId::VALIDITY};
-  const auto validity_physical = validity_type.InternalType();
-  d.Set<const duckdb::LogicalType&>(validity_type);
+  const duckdb::LogicalType validity_logical = duckdb::LogicalTypeId::VALIDITY;
+  const auto validity_physical = validity_logical.InternalType();
+  d.Set<const duckdb::LogicalType&>(validity_logical);
   d.ReadList(3, "validity",
              [&](duckdb::Deserializer::List& list, duckdb::idx_t /*j*/) {
                list.ReadObject([&](duckdb::Deserializer& so) {
@@ -312,9 +307,10 @@ std::unique_ptr<duckdb::ColumnSegment> ColumnReader::Open(
     /*block_id=*/0, /*offset=*/0, byte_size, /*segment_state=*/nullptr);
   if (_type.InternalType() == duckdb::PhysicalType::VARCHAR) {
     if (auto seg_state = segment->GetSegmentState()) {
-      seg_state->Cast<duckdb::UncompressedStringSegmentState>()
-        .overflow_reader =
-        duckdb::make_uniq<IndexInputOverflowReader>(ctx.In());
+      auto& str_state =
+        seg_state->Cast<duckdb::UncompressedStringSegmentState>();
+      str_state.overflow_reader = &ctx;
+      str_state.stream_reader = &ctx;
     }
   }
   return segment;

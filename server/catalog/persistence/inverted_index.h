@@ -62,8 +62,6 @@ struct EntryConfigSerialized {
   search::Features features;
   std::optional<IVFColumnConfig> ivf_config;
   irs::field_id synthetic_column = irs::field_limits::invalid();
-  uint32_t row_group_size = 0;
-  uint32_t norm_row_group_size = 0;
   irs::field_id null_field_id = irs::field_limits::invalid();
   irs::field_id bool_field_id = irs::field_limits::invalid();
   irs::field_id numeric_field_id = irs::field_limits::invalid();
@@ -90,6 +88,7 @@ struct InvertedIndexData {
   // maintained only when it evaluates to true. An empty serialized_expr
   // means a full index. return_type is BOOLEAN.
   ExpressionData predicate;
+  std::string comment;
 };
 
 }  // namespace sdb::catalog::persistence

@@ -160,15 +160,15 @@ struct IndexWriterOptions : public SegmentOptions {
   // Comparator defines physical order of documents in each segment
   // produced by an index_writer.
   // empty == use default system sorting order
-  const Comparer* comparator{nullptr};
+  const Comparer* comparator = nullptr;
 
   // Number of free segments cached in the segment pool for reuse
   // 0 == do not cache any segments, i.e. always create new segments
-  size_t segment_pool_size{128};  // arbitrary size
+  size_t segment_pool_size = 128;  // arbitrary size
 
   // Acquire an exclusive lock on the repository to guard against index
   // corruption from multiple index_writers
-  bool lock_repository{true};
+  bool lock_repository = true;
 
   // Enables the typed .col on segments allocated by this writer.
   // Lifetime of `*db` must extend until IndexWriter shutdown.
@@ -179,7 +179,8 @@ struct IndexWriterOptions : public SegmentOptions {
   // the serenedb host overrides per write (SetFieldOptions) and per merge
   // (Compact).
   ColumnOptionsProvider column_options;
-  NormColumnOptionsProvider norm_column_options;
+  NormColumnIdProvider norm_column_id;
+  uint32_t row_group_size = DEFAULT_ROW_GROUP_SIZE;
 
   IndexWriterOptions() {}  // compiler requires non-default definition
 };
@@ -451,9 +452,22 @@ class IndexWriter : private util::Noncopyable {
       if (segment == nullptr) {
         return true;
       }
+      if (_tick_source) {
+        // Reserve one extra tick so first_tick (= last - queries) lands
+        // strictly above every previously committed tick.
+        return CommitImpl(_tick_source(_queries + 1));
+      }
       const auto first_tick =
         _writer->_tick.fetch_add(_queries, std::memory_order_relaxed);
       return CommitImpl(first_tick + _queries);
+    }
+
+    // Every commit of this transaction (including the commit-on-flush road)
+    // reserves its ticks through `source` (called with the range size,
+    // returns the LAST tick of the reserved range) fresh at commit time,
+    // instead of the writer's private counter.
+    void SetTickSource(std::function<uint64_t(uint64_t)> source) noexcept {
+      _tick_source = std::move(source);
     }
 
     // Like Commit(), but writes the active segment in the calling thread first
@@ -464,6 +478,13 @@ class IndexWriter : private util::Noncopyable {
         segment->Flush();
       }
       return Commit();
+    }
+
+    bool FlushAndCommit(uint64_t tick) noexcept {
+      if (auto* segment = _active.Segment()) {
+        segment->Flush();
+      }
+      return Commit(tick);
     }
 
     bool Commit(uint64_t last_tick) noexcept {
@@ -516,6 +537,7 @@ class IndexWriter : private util::Noncopyable {
     // We can use active_.Segment()->queries_.size() for same purpose
     uint64_t _queries{0};
     std::shared_ptr<const IndexFieldOptions> _field_options;
+    std::function<uint64_t(uint64_t)> _tick_source;
   };
   static_assert(std::is_nothrow_move_constructible_v<Transaction>);
   static_assert(std::is_nothrow_move_assignable_v<Transaction>);
@@ -995,7 +1017,8 @@ class IndexWriter : private util::Noncopyable {
   // Abort transaction
   void Abort() noexcept;
 
-  IndexFeatures _wand_features{};  // Set of features required for wand
+  // Set of features required for score bounds
+  IndexFeatures _score_bound_features{};
   ScorerPtr _topk_scorer;
   duckdb::DatabaseInstance* _db = nullptr;
   // Fallback options (FunctionFieldOptions wrapping the provider callbacks),

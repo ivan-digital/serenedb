@@ -33,12 +33,37 @@ auto_fallback_to_full_download	on	Allows automatically falling back to full file
 autoinstall_extension_repository	(empty)	Overrides the custom endpoint for extension installation on autoloading
 autoinstall_known_extensions	off	Whether known extensions are allowed to be automatically installed when a query depends on them
 autoload_known_extensions	off	Whether known extensions are allowed to be automatically loaded when a query depends on them
+azure_account_name	NULL	Azure account name, when set, the extension will attempt to automatically detect credentials
+azure_context_caching	1	Enable/disable the caching of some context when performing queries. This cache is by default enable, and will for a given connection keep a local context when performing a query. If you suspect that the caching is causing some side effect you can try to disable it by setting this option to false.
+azure_credential_chain	NULL	Ordered list of Azure credential providers, in string format separated by ';'. E.g. 'cli;workload_identity;managed_identity;env'
+azure_endpoint	blob.core.windows.net	Override the azure endpoint for when the Azure credential providers are used.
+azure_http_proxy	NULL	Proxy to use when login & performing request to azure. By default it will use the HTTP_PROXY environment variable if set.
+azure_http_stats	0	Include http info from the Azure Storage in the explain analyze statement.
+azure_proxy_password	NULL	Http proxy password if needed.
+azure_proxy_user_name	NULL	Http proxy user name if needed.
+azure_read_buffer_size	8388608	Size of the read buffer.
+azure_storage_connection_string	NULL	Azure connection string, used for authenticating and configuring azure requests
+azure_write_block_size	8388608	Size in bytes of each block for Blob/DFS writes. 0 restores the default (8 MiB). Max 4000 MiB (Azure per-request limit). Azure hard-limits a blob to 50,000 blocks; increase this to write files larger than 50,000 × azure_write_block_size bytes.
+azure_write_staged_blocks_per_commit	0	Number of blocks staged before an intermediate CommitBlockList. 0 (default) disables intermediate commits; the full block list is committed on close. Non-zero values make partial writes visible sooner at the cost of extra commit RPCs. Does not affect the 50,000-block blob limit; increase azure_write_block_size for that.
 binary_as_string	off	In Parquet files, interpret binary data as a string.
 block_allocator_memory	0 bytes	Physical memory that the block allocator is allowed to use (this memory is never freed and cannot be reduced).
 bytea_output	hex	Sets the output format for bytea.
 ca_cert_file	(empty)	Path to a custom certificate file for self-signed certificates.
 cache_local_files	off	Whether the external file cache also caches local files (remote files are always cached)
 catalog_error_max_schemas	100	The maximum number of schemas the system will scan for "did you mean..." style errors in the catalog
+ch_binary_as_blob	off	Read ClickHouse String/FixedString columns as BLOB instead of VARCHAR
+ch_connection_cache	on	Whether to reuse (pool) ClickHouse connections across statements; setting this to false bypasses the connection pool entirely (dynamic kill switch)
+ch_debug_show_queries	off	DEBUG SETTING: print all queries sent to ClickHouse to stdout
+ch_experimental_filter_pushdown	on	Whether or not to use filter pushdown
+ch_order_pushdown	on	Push ORDER BY and LIMIT clauses to ClickHouse (default: true)
+ch_pool_acquire_mode	force	How to acquire connections from the pool: 'force' (always connect, ignore pool limit), 'wait' (block until available), 'try' (fail immediately if unavailable) (default: force)
+ch_pool_enable_reaper_thread	on	Whether to run the pool reaper thread that periodically closes connections exceeding 'ch_pool_max_lifetime_millis' or 'ch_pool_idle_timeout_millis'
+ch_pool_enable_thread_local_cache	off	Whether to enable the connection caching in thread-local cache. Such connections are pinned to their threads and are not made available to other threads, while still taking a place in the pool
+ch_pool_idle_timeout_millis	60000	Maximum number of milliseconds a connection can sit idle in the pool; checked on lease and, with the reaper thread enabled, in the background
+ch_pool_max_connections	<slt:ignore>	Maximum number of connections that are allowed to be cached in a connection pool for each attached ClickHouse database
+ch_pool_max_lifetime_millis	0	Maximum number of milliseconds a connection can be kept open; checked on lease/return and, with the reaper thread enabled, in the background
+ch_pool_wait_timeout_millis	30000	Maximum number of milliseconds to wait when acquiring a connection from a pool where all available connections are already taken
+ch_statement_timeout_millis	NULL	Maximum milliseconds a ClickHouse scan/execute query may run (0 = unlimited)
 checkpoint_on_detach	DEFAULT	Override checkpoint behavior when detaching a database. ENABLED always checkpoints, DISABLED never checkpoints, DEFAULT defers to the global checkpoint_on_shutdown setting.
 checkpoint_threshold	16.0 MiB	The WAL size threshold at which to automatically trigger a checkpoint (e.g. 1GB)
 cleanup_interval_step	1	Number of commit ticks between background unreferenced-file cleanup passes for newly created inverted indexes. Per-index WITH (cleanup_interval_step = ...) overrides. 0 disables cleanup. Default: 1.
@@ -132,6 +157,7 @@ file_search_path	(empty)	A comma separated list of directories to search for inp
 force_bitpacking_mode	AUTO	DEBUG SETTING: forces a specific bitpacking mode
 force_column_metadata_reuse	off	Force re-use of row group metadata on a column-level when checkpointing on older storage versions 6 and 7. This breaks storage backward-compatibility with older DuckDB versions.
 force_compression	auto	DEBUG SETTING: forces a specific compression method to be used
+force_dict_fsst_mode	DEFAULT	DEBUG SETTING: pins the dict_fsst string compression mode (case-insensitive). 'DEFAULT' follows storage ownership (serenedb-owned -> auto across all modes; native duckdb -> native modes only); 'AUTO' forces auto across all modes; 'AUTO_NATIVE' forces auto across the native modes only (DICTIONARY, DICT_FSST, FSST_ONLY); or pin one mode: 'DICTIONARY', 'DICT_FSST', 'FSST_ONLY', 'DICT_FSST_PLUS', 'FSST_PLUS'
 force_download	off	Forces upfront download of file
 force_download_threshold	0	Forces upfront download of files smaller than the given size in bytes
 force_mbedtls_unsafe	off	Enable mbedtls for encryption (WARNING: unsafe to use)
@@ -150,10 +176,10 @@ http_retry_backoff	4	Backoff factor for exponentially increasing retry wait time
 http_retry_wait_ms	100	Time between retries
 http_timeout	30	HTTP timeout read/write/connection/retry (in seconds)
 httpfs_client_implementation	default	Select which is the HTTPUtil implementation to be used
-httpfs_connection_caching	off	Enable connection caching for HTTP requests
+httpfs_connection_caching	on	Enable connection caching for HTTP requests
 iceberg_logging_post_body_truncate_limit	10000	Maximum number of characters of a REST catalog POST body to include in Iceberg log messages. Bodies longer than this are truncated with a trailing '... (truncated)' marker. Set to 0 to omit the body.
 iceberg_test_force_token_expiry	off	DEBUG SETTING: force OAuth2 token expiry for testing automatic refresh
-iceberg_use_metadata_log	on	Whether or not to make use of the (optional) 'metadata-log' of a table to ensure atomicity guarantees hold, at the cost of making another GET for json metadata in rare circumstances
+iceberg_use_metadata_log	off	Whether or not to make use of the (optional) 'metadata-log' of a table to ensure atomicity guarantees hold, at the cost of making another GET for json metadata in rare circumstances
 iceberg_via_aws_sdk_for_catalog_interactions	off	Use legacy code to interact with AWS-based catalogs, via AWS's SDK
 ieee_floating_point_ops	on	Use IEEE 754 behavior for supported floating point operations, returning NAN/INF instead of errors/NULL.
 ignore_row_group_size_for_partitioned_tables	off	Ignore unsupported write.parquet.row-group-size-bytes table property for partitioned tables
@@ -185,7 +211,6 @@ memory_limit	<slt:ignore>	The maximum memory of the system (e.g. 1GB)
 merge_http_secret_into_s3_request	on	Merges http secret params into S3 requests
 merge_join_threshold	1000	The maximum number of rows on either table to choose a merge join
 nested_loop_join_threshold	5	The maximum number of rows on either table to choose a nested loop join
-norm_row_group_size	122880	Default column row-group size for norm columns of text-indexed fields (Norm feature) in newly created inverted indexes. Per-column (row_group_size = ...) and per-index WITH (row_group_size = ...) override. Reads from existing indexes are unaffected. Default: 122'880.
 null_order	NULLS_LAST	NULL ordering used when none is specified (NULLS_FIRST or NULLS_LAST)
 old_implicit_casting	off	Allow implicit casting to/from VARCHAR
 operator_memory_limit	NULL	The maximum memory for query intermediates (sorts, hash tables) per connection (e.g. 256MB)
@@ -200,7 +225,7 @@ password	(empty)	The password to use. Ignored for legacy compatibility.
 perfect_ht_threshold	12	Threshold in bytes for when to use a perfect hash table
 pg_array_as_varchar	off	Read Postgres arrays as varchar - enables reading mixed dimensional arrays
 pg_connection_cache	on	Whether or not to use the connection pooling. This option is deprecated, instead to disable the connection pooling use "SET pg_pool_max_connections=0" for newly attached Postgres databases and "FROM postgres_configure_pool(catalog_name='my_attached_postgres_db', max_connections=0)" for already attached Postgres databases.
-pg_connection_limit	32	The maximum amount of concurrent Postgres connections. This option is deprecated, instead use "SET pg_pool_max_connections = 42" for newly attached Postgres databases and "FROM postgres_configure_pool(catalog_name='my_attached_postgres_db', max_connections=42)" for already attached Postgres databases.
+pg_connection_limit	<slt:ignore>	The maximum amount of concurrent Postgres connections. This option is deprecated, instead use "SET pg_pool_max_connections = 42" for newly attached Postgres databases and "FROM postgres_configure_pool(catalog_name='my_attached_postgres_db', max_connections=42)" for already attached Postgres databases.
 pg_debug_show_queries	off	DEBUG SETTING: print all queries sent to Postgres to stdout
 pg_experimental_filter_pushdown	on	Whether or not to use filter pushdown
 pg_idle_in_transaction_timeout_millis	NULL	Postgres idle in transaction timeout in milliseconds to set on scan connections
@@ -213,7 +238,7 @@ pg_pool_enable_reaper_thread	on	Whether to enable the connection pool reaper thr
 pg_pool_enable_thread_local_cache	off	Whether to enable the connection caching in thread-local cache. Such connections are getting pinned to the threads and are not made available to other threads, while still taking the place in the pool. This option only applies to newly attached Postgres databases, to configure a database that is already attached use "FROM postgres_configure_pool(catalog_name='my_attached_postgres_db', enable_thread_local_cache=FALSE)"
 pg_pool_health_check_query	SELECT 1	The query that is used to check that the connection is healthy. Setting this option to an empty string disables the health check. This option only applies to newly attached Postgres databases, to configure a database that is already attached use "FROM postgres_configure_pool(catalog_name='my_attached_postgres_db', health_check_query=SELECT 42)"
 pg_pool_idle_timeout_millis	60000	Maximum number of milliseconds the connection can be kept idle in the pool. This number is checked when the connection is taken from the pool. When the connection pool reaper thread is enabled ('pg_pool_enable_reaper_thread' option), then this number is checked in background periodically. This option only applies to newly attached Postgres databases, to configure a database that is already attached use "FROM postgres_configure_pool(catalog_name='my_attached_postgres_db', idle_timeout_millis=300000)"
-pg_pool_max_connections	32	Maximum number of connections that are allowed to be cached in a connection pool for each attached Postgres database. This number can be temporary exceeded when parallel scans are used. This option only applies to newly attached Postgres databases, to configure a database that is already attached use "FROM postgres_configure_pool(catalog_name='my_attached_postgres_db', max_connections=42)"
+pg_pool_max_connections	<slt:ignore>	Maximum number of connections that are allowed to be cached in a connection pool for each attached Postgres database. This number can be temporary exceeded when parallel scans are used. This option only applies to newly attached Postgres databases, to configure a database that is already attached use "FROM postgres_configure_pool(catalog_name='my_attached_postgres_db', max_connections=42)"
 pg_pool_max_lifetime_millis	0	Maximum number of milliseconds the connection can be kept open. This number is checked when the connection is taken from the pool and returned to the pool. When the connection pool reaper thread is enabled ('pg_pool_enable_reaper_thread' option), then this number is checked in background periodically. This option only applies to newly attached Postgres databases, to configure a database that is already attached use "FROM postgres_configure_pool(catalog_name='my_attached_postgres_db', max_lifetime_millis=600000)"
 pg_pool_wait_timeout_millis	30000	Maximum number of milliseconds to wait when acquiring a connection from a pool where all available connections are already taken. This option only applies to newly attached Postgres databases, to configure a database that is already attached use "FROM postgres_configure_pool(catalog_name='my_attached_postgres_db', wait_timeout_millis=60000)"
 pg_statement_timeout_millis	NULL	Postgres statement timeout in milliseconds to set on scan connections
@@ -236,8 +261,9 @@ profiling_renderer_settings	{}	A map of settings passed to the renderer of the p
 progress_bar_time	2000	Sets the time (in milliseconds) how long a query needs to take before we start printing a progress bar
 refresh_interval	1000	Background refresh interval (ms) for newly created inverted indexes. Per-index WITH (refresh_interval = ...) overrides. 0 disables the refresh task. Default: 1000.
 regex_match_operator_semantics	partial	Configures whether regex match operators use partial or full string matching
+reindex_interval	0	Periodic reindex interval (ms) for newly created VIEW-backed inverted indexes: every tick runs the ordinary REINDEX road (up_to_date / delta / rebuild) as the index owner. Per-index WITH (reindex_interval = ...) overrides; ALTER INDEX SET retunes a live loop. 0 disables the task. Hint-less iceberg sources refresh from the background only when the GLOBAL unsafe_enable_version_guessing is set. Default: 0.
 role	none	Sets the current role.
-row_group_size	122880	Default column row-group size for INCLUDEd in newly created inverted indexes. Per-column (row_group_size = ...) and per-index WITH (row_group_size = ...) override. Reads from existing indexes are unaffected. Default: 122'880.
+row_group_size	122880	Default columnstore row-group size for newly created inverted indexes. Per-index WITH (row_group_size = ...) overrides it. Reads from existing indexes are unaffected. Default: 122'880.
 s3_access_key_id	NULL	S3 Access Key ID
 s3_allow_recursive_globbing	on	Whether globs on S3-like storage are optimized with recursive strategy (alterative is listing)
 s3_endpoint	NULL	S3 Endpoint
@@ -257,9 +283,10 @@ scalar_subquery_error_on_multiple_rows	on	When a scalar subquery returns multipl
 scheduler_process_partial	off	Partially process tasks before rescheduling - allows for more scheduler fairness between separate queries
 schema	public	Sets the default search schema. Equivalent to setting search_path to a single value.
 scram_iterations	4096	Sets the iteration count for SCRAM secret generation.
-sdb_disable_top_k_optimization	off	When true, the optimizer skips pulling `ORDER BY <scorer>(...) DESC LIMIT k` into the inverted-index scan, so WAND (Block-Max top-K) pruning never engages. Default: false (optimization on).
+sdb_disable_top_k_optimization	off	When true, the optimizer skips pulling `ORDER BY <scorer>(...) DESC LIMIT k` into the inverted-index scan, so block-max score pruning never engages. Default: false (optimization on).
 sdb_ivf_posting_size	1024	Target IVF posting-list size (leaf cap t), captured into the index config at CREATE INDEX. Smaller values force deeper multi-level centroid trees (useful for testing). Default 1024.
 sdb_ivf_sample_factor	0.2	Fraction of rows used to train the IVF centroid tree (sample_size = sample_factor * N), captured into the index config at CREATE INDEX. Any value in (0, 1]. Default 0.2.
+sdb_levenshtein_max_terms	64	The maximum number of dictionary terms a fuzzy predicate (`ts_levenshtein`) expands to per index segment. Terms closest to the query survive; the rest neither match nor contribute to scoring. Higher values improve recall on wide expansions at the cost of per-query work. 0 removes the cap, so every term within the edit distance matches. Default 64.
 sdb_nprobe	8	Number of IVF cluster lists scanned per vector-similarity query. Higher values improve recall at the cost of latency. Default 8.
 sdb_rerank_factor	4	Multiplier applied to LIMIT k to size the candidate pool re-scored with exact distances for a quantized IVF vector-similarity query (pool = sdb_rerank_factor * k). Higher values improve recall at the cost of latency; 0 disables reranking (top-k picked by the approximate quantized distance). Default 4. Unquantized (quant = 'none') indexes never rerank, regardless of this setting.
 sdb_scored_terms_limit	1024	The maximum number of terms to consider for scoring in multi-term filters. Higher values give more accurate IDF-style scoring at the cost of memory and per-query work. 0 disables scored-term collection entirely.
@@ -342,12 +369,37 @@ auto_fallback_to_full_download	on	Allows automatically falling back to full file
 autoinstall_extension_repository	(empty)	Overrides the custom endpoint for extension installation on autoloading
 autoinstall_known_extensions	off	Whether known extensions are allowed to be automatically installed when a query depends on them
 autoload_known_extensions	off	Whether known extensions are allowed to be automatically loaded when a query depends on them
+azure_account_name	NULL	Azure account name, when set, the extension will attempt to automatically detect credentials
+azure_context_caching	1	Enable/disable the caching of some context when performing queries. This cache is by default enable, and will for a given connection keep a local context when performing a query. If you suspect that the caching is causing some side effect you can try to disable it by setting this option to false.
+azure_credential_chain	NULL	Ordered list of Azure credential providers, in string format separated by ';'. E.g. 'cli;workload_identity;managed_identity;env'
+azure_endpoint	blob.core.windows.net	Override the azure endpoint for when the Azure credential providers are used.
+azure_http_proxy	NULL	Proxy to use when login & performing request to azure. By default it will use the HTTP_PROXY environment variable if set.
+azure_http_stats	0	Include http info from the Azure Storage in the explain analyze statement.
+azure_proxy_password	NULL	Http proxy password if needed.
+azure_proxy_user_name	NULL	Http proxy user name if needed.
+azure_read_buffer_size	8388608	Size of the read buffer.
+azure_storage_connection_string	NULL	Azure connection string, used for authenticating and configuring azure requests
+azure_write_block_size	8388608	Size in bytes of each block for Blob/DFS writes. 0 restores the default (8 MiB). Max 4000 MiB (Azure per-request limit). Azure hard-limits a blob to 50,000 blocks; increase this to write files larger than 50,000 × azure_write_block_size bytes.
+azure_write_staged_blocks_per_commit	0	Number of blocks staged before an intermediate CommitBlockList. 0 (default) disables intermediate commits; the full block list is committed on close. Non-zero values make partial writes visible sooner at the cost of extra commit RPCs. Does not affect the 50,000-block blob limit; increase azure_write_block_size for that.
 binary_as_string	off	In Parquet files, interpret binary data as a string.
 block_allocator_memory	0 bytes	Physical memory that the block allocator is allowed to use (this memory is never freed and cannot be reduced).
 bytea_output	hex	Sets the output format for bytea.
 ca_cert_file	(empty)	Path to a custom certificate file for self-signed certificates.
 cache_local_files	off	Whether the external file cache also caches local files (remote files are always cached)
 catalog_error_max_schemas	100	The maximum number of schemas the system will scan for "did you mean..." style errors in the catalog
+ch_binary_as_blob	off	Read ClickHouse String/FixedString columns as BLOB instead of VARCHAR
+ch_connection_cache	on	Whether to reuse (pool) ClickHouse connections across statements; setting this to false bypasses the connection pool entirely (dynamic kill switch)
+ch_debug_show_queries	off	DEBUG SETTING: print all queries sent to ClickHouse to stdout
+ch_experimental_filter_pushdown	on	Whether or not to use filter pushdown
+ch_order_pushdown	on	Push ORDER BY and LIMIT clauses to ClickHouse (default: true)
+ch_pool_acquire_mode	force	How to acquire connections from the pool: 'force' (always connect, ignore pool limit), 'wait' (block until available), 'try' (fail immediately if unavailable) (default: force)
+ch_pool_enable_reaper_thread	on	Whether to run the pool reaper thread that periodically closes connections exceeding 'ch_pool_max_lifetime_millis' or 'ch_pool_idle_timeout_millis'
+ch_pool_enable_thread_local_cache	off	Whether to enable the connection caching in thread-local cache. Such connections are pinned to their threads and are not made available to other threads, while still taking a place in the pool
+ch_pool_idle_timeout_millis	60000	Maximum number of milliseconds a connection can sit idle in the pool; checked on lease and, with the reaper thread enabled, in the background
+ch_pool_max_connections	<slt:ignore>	Maximum number of connections that are allowed to be cached in a connection pool for each attached ClickHouse database
+ch_pool_max_lifetime_millis	0	Maximum number of milliseconds a connection can be kept open; checked on lease/return and, with the reaper thread enabled, in the background
+ch_pool_wait_timeout_millis	30000	Maximum number of milliseconds to wait when acquiring a connection from a pool where all available connections are already taken
+ch_statement_timeout_millis	NULL	Maximum milliseconds a ClickHouse scan/execute query may run (0 = unlimited)
 checkpoint_on_detach	DEFAULT	Override checkpoint behavior when detaching a database. ENABLED always checkpoints, DISABLED never checkpoints, DEFAULT defers to the global checkpoint_on_shutdown setting.
 checkpoint_threshold	16.0 MiB	The WAL size threshold at which to automatically trigger a checkpoint (e.g. 1GB)
 cleanup_interval_step	1	Number of commit ticks between background unreferenced-file cleanup passes for newly created inverted indexes. Per-index WITH (cleanup_interval_step = ...) overrides. 0 disables cleanup. Default: 1.
@@ -441,6 +493,7 @@ file_search_path	(empty)	A comma separated list of directories to search for inp
 force_bitpacking_mode	AUTO	DEBUG SETTING: forces a specific bitpacking mode
 force_column_metadata_reuse	off	Force re-use of row group metadata on a column-level when checkpointing on older storage versions 6 and 7. This breaks storage backward-compatibility with older DuckDB versions.
 force_compression	auto	DEBUG SETTING: forces a specific compression method to be used
+force_dict_fsst_mode	DEFAULT	DEBUG SETTING: pins the dict_fsst string compression mode (case-insensitive). 'DEFAULT' follows storage ownership (serenedb-owned -> auto across all modes; native duckdb -> native modes only); 'AUTO' forces auto across all modes; 'AUTO_NATIVE' forces auto across the native modes only (DICTIONARY, DICT_FSST, FSST_ONLY); or pin one mode: 'DICTIONARY', 'DICT_FSST', 'FSST_ONLY', 'DICT_FSST_PLUS', 'FSST_PLUS'
 force_download	off	Forces upfront download of file
 force_download_threshold	0	Forces upfront download of files smaller than the given size in bytes
 force_mbedtls_unsafe	off	Enable mbedtls for encryption (WARNING: unsafe to use)
@@ -459,10 +512,10 @@ http_retry_backoff	4	Backoff factor for exponentially increasing retry wait time
 http_retry_wait_ms	100	Time between retries
 http_timeout	30	HTTP timeout read/write/connection/retry (in seconds)
 httpfs_client_implementation	default	Select which is the HTTPUtil implementation to be used
-httpfs_connection_caching	off	Enable connection caching for HTTP requests
+httpfs_connection_caching	on	Enable connection caching for HTTP requests
 iceberg_logging_post_body_truncate_limit	10000	Maximum number of characters of a REST catalog POST body to include in Iceberg log messages. Bodies longer than this are truncated with a trailing '... (truncated)' marker. Set to 0 to omit the body.
 iceberg_test_force_token_expiry	off	DEBUG SETTING: force OAuth2 token expiry for testing automatic refresh
-iceberg_use_metadata_log	on	Whether or not to make use of the (optional) 'metadata-log' of a table to ensure atomicity guarantees hold, at the cost of making another GET for json metadata in rare circumstances
+iceberg_use_metadata_log	off	Whether or not to make use of the (optional) 'metadata-log' of a table to ensure atomicity guarantees hold, at the cost of making another GET for json metadata in rare circumstances
 iceberg_via_aws_sdk_for_catalog_interactions	off	Use legacy code to interact with AWS-based catalogs, via AWS's SDK
 ieee_floating_point_ops	on	Use IEEE 754 behavior for supported floating point operations, returning NAN/INF instead of errors/NULL.
 ignore_row_group_size_for_partitioned_tables	off	Ignore unsupported write.parquet.row-group-size-bytes table property for partitioned tables
@@ -494,7 +547,6 @@ memory_limit	<slt:ignore>	The maximum memory of the system (e.g. 1GB)
 merge_http_secret_into_s3_request	on	Merges http secret params into S3 requests
 merge_join_threshold	1000	The maximum number of rows on either table to choose a merge join
 nested_loop_join_threshold	5	The maximum number of rows on either table to choose a nested loop join
-norm_row_group_size	122880	Default column row-group size for norm columns of text-indexed fields (Norm feature) in newly created inverted indexes. Per-column (row_group_size = ...) and per-index WITH (row_group_size = ...) override. Reads from existing indexes are unaffected. Default: 122'880.
 null_order	NULLS_LAST	NULL ordering used when none is specified (NULLS_FIRST or NULLS_LAST)
 old_implicit_casting	off	Allow implicit casting to/from VARCHAR
 operator_memory_limit	NULL	The maximum memory for query intermediates (sorts, hash tables) per connection (e.g. 256MB)
@@ -509,7 +561,7 @@ password	(empty)	The password to use. Ignored for legacy compatibility.
 perfect_ht_threshold	12	Threshold in bytes for when to use a perfect hash table
 pg_array_as_varchar	off	Read Postgres arrays as varchar - enables reading mixed dimensional arrays
 pg_connection_cache	on	Whether or not to use the connection pooling. This option is deprecated, instead to disable the connection pooling use "SET pg_pool_max_connections=0" for newly attached Postgres databases and "FROM postgres_configure_pool(catalog_name='my_attached_postgres_db', max_connections=0)" for already attached Postgres databases.
-pg_connection_limit	32	The maximum amount of concurrent Postgres connections. This option is deprecated, instead use "SET pg_pool_max_connections = 42" for newly attached Postgres databases and "FROM postgres_configure_pool(catalog_name='my_attached_postgres_db', max_connections=42)" for already attached Postgres databases.
+pg_connection_limit	<slt:ignore>	The maximum amount of concurrent Postgres connections. This option is deprecated, instead use "SET pg_pool_max_connections = 42" for newly attached Postgres databases and "FROM postgres_configure_pool(catalog_name='my_attached_postgres_db', max_connections=42)" for already attached Postgres databases.
 pg_debug_show_queries	off	DEBUG SETTING: print all queries sent to Postgres to stdout
 pg_experimental_filter_pushdown	on	Whether or not to use filter pushdown
 pg_idle_in_transaction_timeout_millis	NULL	Postgres idle in transaction timeout in milliseconds to set on scan connections
@@ -522,7 +574,7 @@ pg_pool_enable_reaper_thread	on	Whether to enable the connection pool reaper thr
 pg_pool_enable_thread_local_cache	off	Whether to enable the connection caching in thread-local cache. Such connections are getting pinned to the threads and are not made available to other threads, while still taking the place in the pool. This option only applies to newly attached Postgres databases, to configure a database that is already attached use "FROM postgres_configure_pool(catalog_name='my_attached_postgres_db', enable_thread_local_cache=FALSE)"
 pg_pool_health_check_query	SELECT 1	The query that is used to check that the connection is healthy. Setting this option to an empty string disables the health check. This option only applies to newly attached Postgres databases, to configure a database that is already attached use "FROM postgres_configure_pool(catalog_name='my_attached_postgres_db', health_check_query=SELECT 42)"
 pg_pool_idle_timeout_millis	60000	Maximum number of milliseconds the connection can be kept idle in the pool. This number is checked when the connection is taken from the pool. When the connection pool reaper thread is enabled ('pg_pool_enable_reaper_thread' option), then this number is checked in background periodically. This option only applies to newly attached Postgres databases, to configure a database that is already attached use "FROM postgres_configure_pool(catalog_name='my_attached_postgres_db', idle_timeout_millis=300000)"
-pg_pool_max_connections	32	Maximum number of connections that are allowed to be cached in a connection pool for each attached Postgres database. This number can be temporary exceeded when parallel scans are used. This option only applies to newly attached Postgres databases, to configure a database that is already attached use "FROM postgres_configure_pool(catalog_name='my_attached_postgres_db', max_connections=42)"
+pg_pool_max_connections	<slt:ignore>	Maximum number of connections that are allowed to be cached in a connection pool for each attached Postgres database. This number can be temporary exceeded when parallel scans are used. This option only applies to newly attached Postgres databases, to configure a database that is already attached use "FROM postgres_configure_pool(catalog_name='my_attached_postgres_db', max_connections=42)"
 pg_pool_max_lifetime_millis	0	Maximum number of milliseconds the connection can be kept open. This number is checked when the connection is taken from the pool and returned to the pool. When the connection pool reaper thread is enabled ('pg_pool_enable_reaper_thread' option), then this number is checked in background periodically. This option only applies to newly attached Postgres databases, to configure a database that is already attached use "FROM postgres_configure_pool(catalog_name='my_attached_postgres_db', max_lifetime_millis=600000)"
 pg_pool_wait_timeout_millis	30000	Maximum number of milliseconds to wait when acquiring a connection from a pool where all available connections are already taken. This option only applies to newly attached Postgres databases, to configure a database that is already attached use "FROM postgres_configure_pool(catalog_name='my_attached_postgres_db', wait_timeout_millis=60000)"
 pg_statement_timeout_millis	NULL	Postgres statement timeout in milliseconds to set on scan connections
@@ -545,8 +597,9 @@ profiling_renderer_settings	{}	A map of settings passed to the renderer of the p
 progress_bar_time	2000	Sets the time (in milliseconds) how long a query needs to take before we start printing a progress bar
 refresh_interval	1000	Background refresh interval (ms) for newly created inverted indexes. Per-index WITH (refresh_interval = ...) overrides. 0 disables the refresh task. Default: 1000.
 regex_match_operator_semantics	partial	Configures whether regex match operators use partial or full string matching
+reindex_interval	0	Periodic reindex interval (ms) for newly created VIEW-backed inverted indexes: every tick runs the ordinary REINDEX road (up_to_date / delta / rebuild) as the index owner. Per-index WITH (reindex_interval = ...) overrides; ALTER INDEX SET retunes a live loop. 0 disables the task. Hint-less iceberg sources refresh from the background only when the GLOBAL unsafe_enable_version_guessing is set. Default: 0.
 role	none	Sets the current role.
-row_group_size	122880	Default column row-group size for INCLUDEd in newly created inverted indexes. Per-column (row_group_size = ...) and per-index WITH (row_group_size = ...) override. Reads from existing indexes are unaffected. Default: 122'880.
+row_group_size	122880	Default columnstore row-group size for newly created inverted indexes. Per-index WITH (row_group_size = ...) overrides it. Reads from existing indexes are unaffected. Default: 122'880.
 s3_access_key_id	NULL	S3 Access Key ID
 s3_allow_recursive_globbing	on	Whether globs on S3-like storage are optimized with recursive strategy (alterative is listing)
 s3_endpoint	NULL	S3 Endpoint
@@ -566,9 +619,10 @@ scalar_subquery_error_on_multiple_rows	on	When a scalar subquery returns multipl
 scheduler_process_partial	off	Partially process tasks before rescheduling - allows for more scheduler fairness between separate queries
 schema	public	Sets the default search schema. Equivalent to setting search_path to a single value.
 scram_iterations	4096	Sets the iteration count for SCRAM secret generation.
-sdb_disable_top_k_optimization	off	When true, the optimizer skips pulling `ORDER BY <scorer>(...) DESC LIMIT k` into the inverted-index scan, so WAND (Block-Max top-K) pruning never engages. Default: false (optimization on).
+sdb_disable_top_k_optimization	off	When true, the optimizer skips pulling `ORDER BY <scorer>(...) DESC LIMIT k` into the inverted-index scan, so block-max score pruning never engages. Default: false (optimization on).
 sdb_ivf_posting_size	1024	Target IVF posting-list size (leaf cap t), captured into the index config at CREATE INDEX. Smaller values force deeper multi-level centroid trees (useful for testing). Default 1024.
 sdb_ivf_sample_factor	0.2	Fraction of rows used to train the IVF centroid tree (sample_size = sample_factor * N), captured into the index config at CREATE INDEX. Any value in (0, 1]. Default 0.2.
+sdb_levenshtein_max_terms	64	The maximum number of dictionary terms a fuzzy predicate (`ts_levenshtein`) expands to per index segment. Terms closest to the query survive; the rest neither match nor contribute to scoring. Higher values improve recall on wide expansions at the cost of per-query work. 0 removes the cap, so every term within the edit distance matches. Default 64.
 sdb_nprobe	8	Number of IVF cluster lists scanned per vector-similarity query. Higher values improve recall at the cost of latency. Default 8.
 sdb_rerank_factor	4	Multiplier applied to LIMIT k to size the candidate pool re-scored with exact distances for a quantized IVF vector-similarity query (pool = sdb_rerank_factor * k). Higher values improve recall at the cost of latency; 0 disables reranking (top-k picked by the approximate quantized distance). Default 4. Unquantized (quant = 'none') indexes never rerank, regardless of this setting.
 sdb_scored_terms_limit	1024	The maximum number of terms to consider for scoring in multi-term filters. Higher values give more accurate IDF-style scoring at the cost of memory and per-query work. 0 disables scored-term collection entirely.
