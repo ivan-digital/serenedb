@@ -614,6 +614,12 @@ endif()
 ## and collides with ours)
 ################################################################################
 
+# Only the full database consumes it (through clickhouse_scanner_extension,
+# linked in the NOT-iresearch-only branch below). The iresearch-only build
+# never clones the submodule, so an unguarded glob here found no sources and
+# the configure died on an empty target.
+if(NOT SDB_BUILD_IRESEARCH_ONLY)
+
 file(
     GLOB_RECURSE CLICKHOUSE_CPP_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/clickhouse-cpp/clickhouse/*.cpp"
@@ -642,6 +648,8 @@ target_link_libraries(
     clickhouse_cpp
     PUBLIC lz4_static zstd::zstd absl::int128 OpenSSL::SSL OpenSSL::Crypto
 )
+
+endif()
 
 ################################################################################
 ## LINK_DIRECTORIES
