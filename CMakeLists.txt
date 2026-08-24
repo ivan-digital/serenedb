@@ -393,14 +393,17 @@ include(OptimizeForArchitecture)
 if(APPLE)
     set(OS_DARWIN 1)
     set(SDB_IOURING OFF CACHE BOOL "" FORCE)
-    if(NOT CMAKE_CXX_COMPILER_AR)
-        message(
-            FATAL_ERROR
-            "llvm-ar (CMAKE_CXX_COMPILER_AR) is required on macOS"
-        )
+    # Prefer the compiler's own archiver where the toolchain names one, but do
+    # not require it: AppleClang leaves CMAKE_CXX_COMPILER_AR unset, and the
+    # system ar/ranlib CMake falls back to has produced working static
+    # archives for this library all along. Hard-failing here made a plain
+    # `cmake` configure on a stock Xcode toolchain die before it began.
+    if(CMAKE_CXX_COMPILER_AR)
+        set(CMAKE_AR "${CMAKE_CXX_COMPILER_AR}")
     endif()
-    set(CMAKE_AR "${CMAKE_CXX_COMPILER_AR}")
-    set(CMAKE_RANLIB "${CMAKE_CXX_COMPILER_RANLIB}")
+    if(CMAKE_CXX_COMPILER_RANLIB)
+        set(CMAKE_RANLIB "${CMAKE_CXX_COMPILER_RANLIB}")
+    endif()
 else()
     set(OS_LINUX 1)
 endif()
