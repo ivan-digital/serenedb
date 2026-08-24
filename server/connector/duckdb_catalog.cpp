@@ -26,7 +26,10 @@
 #include <duckdb/catalog/catalog_entry/duck_table_entry.hpp>
 #include <duckdb/catalog/catalog_entry/view_catalog_entry.hpp>
 #include <duckdb/catalog/duck_catalog.hpp>
+#include <duckdb/catalog/entry_lookup_info.hpp>
 #include <duckdb/common/multi_file/multi_file_reader.hpp>
+#include <duckdb/common/multi_file/multi_file_states.hpp>
+#include <duckdb/execution/index/bound_index.hpp>
 #include <duckdb/execution/operator/order/physical_order.hpp>
 #include <duckdb/execution/operator/persistent/physical_batch_insert.hpp>
 #include <duckdb/execution/operator/persistent/physical_delete.hpp>
@@ -35,6 +38,7 @@
 #include <duckdb/execution/operator/persistent/physical_update.hpp>
 #include <duckdb/execution/operator/projection/physical_projection.hpp>
 #include <duckdb/execution/physical_plan_generator.hpp>
+#include <duckdb/function/function_binder.hpp>
 #include <duckdb/main/attached_database.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/database_manager.hpp>
@@ -49,9 +53,11 @@
 #include <duckdb/planner/binder.hpp>
 #include <duckdb/planner/expression/bound_columnref_expression.hpp>
 #include <duckdb/planner/expression/bound_constant_expression.hpp>
+#include <duckdb/planner/expression/bound_operator_expression.hpp>
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
 #include <duckdb/planner/expression_binder/index_binder.hpp>
 #include <duckdb/planner/expression_iterator.hpp>
+#include <duckdb/planner/filter/expression_filter.hpp>
 #include <duckdb/planner/operator/logical_create_index.hpp>
 #include <duckdb/planner/operator/logical_create_table.hpp>
 #include <duckdb/planner/operator/logical_delete.hpp>
@@ -62,20 +68,31 @@
 #include <duckdb/planner/operator/logical_projection.hpp>
 #include <duckdb/planner/operator/logical_simple.hpp>
 #include <duckdb/planner/operator/logical_update.hpp>
+#include <duckdb/storage/block_manager.hpp>
+#include <duckdb/storage/data_table.hpp>
 #include <duckdb/storage/database_size.hpp>
+#include <duckdb/storage/table/data_table_info.hpp>
+#include <duckdb/storage/table_io_manager.hpp>
 #include <ranges>
 
+#include "basics/containers/flat_hash_set.h"
+#include "basics/down_cast.h"
 #include "basics/static_strings.h"
 #include "catalog/catalog.h"
+#include "catalog/foreign_server.h"
+#include "catalog/inverted_index.h"
 #include "catalog/pk_spec.h"
 #include "catalog/schema.h"
+#include "catalog/secondary_index.h"
 #include "catalog/store/store.h"
 #include "catalog/table.h"
 #include "catalog/table_options.h"
 #include "catalog/view.h"
 #include "connector/duckdb_client_state.h"
 #include "connector/duckdb_entry_cache.h"
+#include "connector/duckdb_index_scan_entry.h"
 #include "connector/duckdb_index_utils.h"
+#include "connector/duckdb_physical_create_index.h"
 #include "connector/duckdb_physical_ctas.h"
 #include "connector/duckdb_physical_search_delete.h"
 #include "connector/duckdb_physical_search_insert.h"
@@ -84,13 +101,20 @@
 #include "connector/duckdb_schema_entry.h"
 #include "connector/duckdb_table_entry.h"
 #include "connector/duckdb_table_function.h"
+#include "connector/file_manifest.h"
+#include "connector/index_expression.hpp"
 #include "connector/inverted_index_options_util.h"
+#include "connector/pg_logical_types.h"
 #include "connector/search_table_dispatch.h"
 #include "connector/view_fast_path.h"
 #include "pg/connection_context.h"
 #include "pg/errcodes.h"
 #include "pg/sql_exception_macro.h"
 #include "pg/sql_utils.h"
+#include "planning/iceberg_multi_file_list.hpp"
+#include "search/inverted_index_storage.h"
+#include "search/search_table.h"
+#include "storage_engine/search_engine.h"
 
 namespace sdb::connector {
 namespace {
@@ -316,6 +340,8 @@ void DropObject(duckdb::ClientContext& context, duckdb::DropInfo& info) {
           ERR_MSG("cannot drop schema ", info_name,
                   " because it is required by the database system"));
       } else {
+        // Foreign servers are database children (PG shape): DROP SCHEMA can
+        // never take one down, so no attachment cleanup is needed here.
         dropped = catalog.DropSchema(catalog::ActingAs(context), info_catalog,
                                      info_name, info.cascade, missing_ok);
       }
@@ -691,6 +717,30 @@ duckdb::PhysicalOperator& SereneDBCatalog::PlanInsert(
 duckdb::PhysicalOperator& SereneDBCatalog::PlanDelete(
   duckdb::ClientContext& context, duckdb::PhysicalPlanGenerator& planner,
   duckdb::LogicalDelete& op, duckdb::PhysicalOperator& plan) {
+  if (auto* index_entry =
+        dynamic_cast<ViewInvertedIndexScanEntry*>(&op.table)) {
+    // The remove side of REFRESH's equality-delete scan road: `DELETE FROM
+    // <index> WHERE <rows>` plans only on an internal connection (no client
+    // behind it -- only driver code issues statements there); the sink
+    // removes the matched (file, row) pks with the statement's own
+    // transaction on the live index. Wire sessions keep the canonical
+    // DML-on-index error: view indexes have no user DML surface.
+    auto* conn_ctx = GetSereneDBContextPtr(context);
+    if (!conn_ctx || conn_ctx->GetSendBuffer()) {
+      THROW_SQL_ERROR(
+        ERR_CODE(ERRCODE_WRONG_OBJECT_TYPE),
+        ERR_MSG("cannot open relation \"", op.table.name.GetIdentifierName(),
+                "\""),
+        ERR_DETAIL("This operation is not supported for indexes."));
+    }
+    // The scan's row-identity column (the generated_pk struct) is last.
+    std::vector<duckdb::idx_t> pk_indices{plan.types.size() - 1};
+    auto& index_del = planner.Make<SereneDBSearchDelete>(
+      nullptr, index_entry->GetInvertedIndex(), std::move(pk_indices),
+      op.estimated_cardinality);
+    index_del.children.push_back(plan);
+    return index_del;
+  }
   auto& table_entry = RequireBaseTable(op.table);
   auto sdb_table = table_entry.GetSereneDBTable();
 
@@ -718,7 +768,8 @@ duckdb::PhysicalOperator& SereneDBCatalog::PlanDelete(
       }
     }
     auto& search_del = planner.Make<SereneDBSearchDelete>(
-      std::move(sdb_table), std::move(pk_indices), op.estimated_cardinality);
+      std::move(sdb_table), nullptr, std::move(pk_indices),
+      op.estimated_cardinality);
     search_del.children.push_back(plan);
     return search_del;
   }
@@ -847,6 +898,59 @@ duckdb::unique_ptr<duckdb::LogicalOperator> SereneDBCatalog::BindAlterAddIndex(
     duckdb::LogicalOperatorType::LOGICAL_ALTER, std::move(alter_info));
 }
 
+namespace {
+
+// A delta pass keeps the leaf's FULL file list (iceberg keeps its delete
+// state) and narrows the scan with a pushed `file_index IN (...)` filter:
+// the reader skips every other file pre-open. The listing order is not
+// bind-stable (iceberg manifests can enumerate differently), so the delta
+// entries' manifest ids are re-stamped here to `base + ordinal` of THIS
+// listing -- the pk projection `file_index + base` then matches by
+// construction. A delta path missing from the listing means the source
+// moved since the tick's diff: abort, the next tick retries.
+duckdb::vector<duckdb::Value> ComputeDeltaOrdinals(
+  duckdb::MultiFileBindData& mfbd, SereneDBCreateIndexInfo& info) {
+  containers::FlatHashMap<std::string_view, uint64_t> id_by_path;
+  id_by_path.reserve(info.manifest->entries.size());
+  for (const auto& [id, entry] : info.manifest->entries) {
+    id_by_path.emplace(entry.path, id);
+  }
+  const auto files = ListSourceFiles(*mfbd.file_list);
+  duckdb::vector<duckdb::Value> ordinals;
+  ordinals.reserve(info.delta_files.size());
+  auto manifest = std::make_shared<search::FileManifest>(*info.manifest);
+  std::vector<search::FileManifestEntry> delta_entries;
+  delta_entries.reserve(info.delta_files.size());
+  for (uint64_t i = 0; i < files.size(); ++i) {
+    const auto it = id_by_path.find(files[i].path);
+    if (it == id_by_path.end() || it->second < info.delta_file_base) {
+      continue;
+    }
+    auto node = manifest->entries.extract(it->second);
+    SDB_ASSERT(!node.empty());
+    node.mapped().file_id = info.delta_file_base + i;
+    delta_entries.push_back(std::move(node.mapped()));
+    ordinals.push_back(duckdb::Value::UBIGINT(i));
+  }
+  if (ordinals.size() != info.delta_files.size()) {
+    THROW_SQL_ERROR(
+      ERR_CODE(ERRCODE_OBJECT_IN_USE),
+      ERR_MSG("REINDEX delta: the source listing moved during the pass; "
+              "retried on the next tick"));
+  }
+  for (auto& entry : delta_entries) {
+    const auto id = entry.file_id;
+    manifest->entries.insert_or_assign(id, std::move(entry));
+  }
+  info.manifest = std::move(manifest);
+  // First-file stats don't describe the narrowed scan; without this the
+  // optimizer folds partial-index predicates from them.
+  mfbd.initial_reader.reset();
+  return ordinals;
+}
+
+}  // namespace
+
 duckdb::unique_ptr<duckdb::LogicalOperator> SereneDBCatalog::BindCreateIndex(
   duckdb::Binder& binder, duckdb::CreateStatement& stmt,
   duckdb::CatalogEntry& target,
@@ -858,15 +962,21 @@ duckdb::unique_ptr<duckdb::LogicalOperator> SereneDBCatalog::BindCreateIndex(
     RejectIfSearchTable(*sdb_table, "CREATE INDEX");
   }
 
+  // A REINDEX pass arrives as a SereneDBCreateIndexInfo statement (only the
+  // driver can construct that subclass -- the parser never does).
+  const auto* reindex_pass =
+    dynamic_cast<const SereneDBCreateIndexInfo*>(stmt.info.get());
+  if (reindex_pass &&
+      reindex_pass->Pass() == SereneDBCreateIndexInfo::ReindexPass::None) {
+    reindex_pass = nullptr;
+  }
   // View-backed indexes are STATIC -- captured at CREATE INDEX, no DML refresh.
   duckdb::optional_ptr<duckdb::TableCatalogEntry> resolved_table;
   bool view_backed = false;
+  bool delta_pass = false;
   std::optional<ViewFastPath> view_fast_path;
-  int64_t pinned_iceberg_snapshot_id = 0;
+  std::optional<search::FileManifest> captured_manifest;
   std::optional<std::vector<duckdb::idx_t>> kept_view_positions;
-  const auto partial_view_index =
-    !!stmt.info->Cast<duckdb::CreateIndexInfo>().where_clause;
-  std::optional<std::vector<duckdb::column_t>> vcols_opt;
   if (target.type == duckdb::CatalogType::VIEW_ENTRY) {
     view_backed = true;
     auto is_fast_path_wrapper = [](duckdb::LogicalOperator& op) -> bool {
@@ -887,12 +997,16 @@ duckdb::unique_ptr<duckdb::LogicalOperator> SereneDBCatalog::BindCreateIndex(
                             target.ParentSchema().name.GetIdentifierName(),
                             target.name.GetIdentifierName());
     std::optional<ViewFastPath> fp;
-    if (relation_obj &&
-        relation_obj->GetType() == catalog::ObjectType::PgSqlView) {
+    if (relation_obj && relation_obj->GetType() == catalog::ObjectType::View) {
       auto view =
         std::static_pointer_cast<const catalog::PgSqlView>(relation_obj);
-      fp = ResolveViewFastPath(binder.context, *view);
+      auto key_cols = KeyColumnsFromOptions(
+        stmt.info->Cast<duckdb::CreateIndexInfo>().options);
+      fp = ResolveViewFastPath(binder.context, *view, key_cols);
     }
+
+    const auto partial_view_index =
+      !!stmt.info->Cast<duckdb::CreateIndexInfo>().where_clause;
     duckdb::LogicalOperator* leaf_parent_chain_root = plan.get();
     duckdb::LogicalGet* leaf_get = nullptr;
     {
@@ -911,15 +1025,36 @@ duckdb::unique_ptr<duckdb::LogicalOperator> SereneDBCatalog::BindCreateIndex(
     }
     if (fp && leaf_get) {
       view_fast_path = std::move(fp);
-      vcols_opt = BackfillPkVirtualColumns(*view_fast_path);
-      const auto& vcols = *vcols_opt;
+      EnableIcebergSort(leaf_get->bind_data.get());
+      std::optional<duckdb::vector<duckdb::Value>> delta_ordinals;
+      if (reindex_pass &&
+          reindex_pass->Pass() == SereneDBCreateIndexInfo::ReindexPass::Delta) {
+        SDB_ASSERT(leaf_get->bind_data);
+        delta_ordinals = ComputeDeltaOrdinals(
+          leaf_get->bind_data->Cast<duckdb::MultiFileBindData>(),
+          stmt.info->Cast<SereneDBCreateIndexInfo>());
+        delta_pass = true;
+      }
+      const auto vcols = BackfillPkVirtualColumns(*view_fast_path);
 
       const auto leaf_orig_size = leaf_get->GetColumnIds().size();
       duckdb::vector<duckdb::LogicalType> pk_types;
       pk_types.reserve(vcols.size());
-      for (auto vcol : vcols) {
+      for (size_t i = 0; i < vcols.size(); ++i) {
+        const auto vcol = vcols[i];
         if (vcol == duckdb::MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX) {
-          pk_types.push_back(duckdb::LogicalType::UBIGINT);
+          // The glob struct's file half -- the one definition.
+          pk_types.push_back(duckdb::StructType::GetChildType(
+            FileIndexRowNumberStructType(), 0));
+        } else if (view_fast_path->pk_spec ==
+                   catalog::PkSpec::ExternalColumnKey) {
+          // Real key columns of arbitrary types -- project their own types, not
+          // a hardcoded BIGINT (which only fits the file/rowid int64 keys).
+          pk_types.push_back(view_fast_path->key_columns[i].type);
+        } else if (view_fast_path->pk_spec ==
+                   catalog::PkSpec::ExternalPostgresCtid) {
+          // The postgres scanner emits the ctid straight as the struct.
+          pk_types.push_back(pg::CTID());
         } else {
           pk_types.push_back(duckdb::LogicalType::BIGINT);
         }
@@ -932,6 +1067,12 @@ duckdb::unique_ptr<duckdb::LogicalOperator> SereneDBCatalog::BindCreateIndex(
       for (size_t i = 0; i < vcols.size(); ++i) {
         leaf_get->AddColumnId(vcols[i]);
         leaf_get->types.push_back(pk_types[i]);
+        if (view_fast_path->pk_spec == catalog::PkSpec::ExternalPostgresCtid &&
+            vcols[i] == duckdb::COLUMN_IDENTIFIER_ROW_ID) {
+          leaf_get->virtual_columns.insert_or_assign(
+            duckdb::COLUMN_IDENTIFIER_ROW_ID,
+            duckdb::TableColumn("ctid", pg::CTID()));
+        }
         // Iceberg's get_virtual_columns omits file_index even though the
         // reader produces it -- patch the map.
         if (leaf_get->virtual_columns.find(vcols[i]) ==
@@ -946,6 +1087,28 @@ duckdb::unique_ptr<duckdb::LogicalOperator> SereneDBCatalog::BindCreateIndex(
             leaf_get->virtual_columns.emplace(
               vcols[i], duckdb::TableColumn("file_row_number",
                                             duckdb::LogicalType::BIGINT));
+          }
+        }
+      }
+      if (delta_ordinals) {
+        // The narrowed scan: keep only the delta files, pre-open.
+        auto in_expr = duckdb::make_uniq<duckdb::BoundOperatorExpression>(
+          duckdb::ExpressionType::COMPARE_IN, duckdb::LogicalType::BOOLEAN);
+        auto& in_children = in_expr->GetChildrenMutable();
+        in_children.push_back(
+          duckdb::make_uniq<duckdb::BoundReferenceExpression>(
+            duckdb::LogicalType::UBIGINT, 0ULL));
+        for (const auto& ordinal : *delta_ordinals) {
+          in_children.push_back(
+            duckdb::make_uniq<duckdb::BoundConstantExpression>(ordinal));
+        }
+        for (size_t i = 0; i < vcols.size(); ++i) {
+          if (vcols[i] ==
+              duckdb::MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX) {
+            leaf_get->table_filters.PushFilter(
+              duckdb::ProjectionIndex(leaf_orig_size + i),
+              duckdb::make_uniq<duckdb::ExpressionFilter>(std::move(in_expr)));
+            break;
           }
         }
       }
@@ -969,10 +1132,12 @@ duckdb::unique_ptr<duckdb::LogicalOperator> SereneDBCatalog::BindCreateIndex(
         }
       };
       thread_pk_through(thread_pk_through, *leaf_parent_chain_root);
-      if (leaf_get->bind_data) {
-        pinned_iceberg_snapshot_id =
-          ExtractIcebergSnapshotId(*leaf_get->bind_data);
-        EnableIcebergSort(leaf_get->bind_data.get());
+
+      if (IsFilePkSpec(view_fast_path->pk_spec) && !delta_pass) {
+        SDB_ASSERT(leaf_get->bind_data);
+        captured_manifest = CaptureManifest(
+          binder.context,
+          leaf_get->bind_data->Cast<duckdb::MultiFileBindData>());
       }
 
       auto& view_entry = target.Cast<duckdb::ViewCatalogEntry>();
@@ -984,10 +1149,34 @@ duckdb::unique_ptr<duckdb::LogicalOperator> SereneDBCatalog::BindCreateIndex(
         stmt.info->Cast<duckdb::CreateIndexInfo>().parsed_expressions,
         stmt.info->Cast<duckdb::CreateIndexInfo>().where_clause.get(),
         *column_info);
-      if (kept.size() < column_info->names.size() || partial_view_index) {
+      if (kept.size() < column_info->names.size() || partial_view_index ||
+          delta_pass) {
         plan = InsertBackfillFilterProjection(
           std::move(plan), kept, column_info->names.size(), vcols.size(),
           binder.GenerateTableIndex());
+        if (delta_pass) {
+          // The pk's file element: docs are born with their manifest ids,
+          // which are `file_index + base` by construction.
+          auto& proj = plan->Cast<duckdb::LogicalProjection>();
+          for (size_t i = 0; i < vcols.size(); ++i) {
+            if (vcols[i] !=
+                duckdb::MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX) {
+              continue;
+            }
+            auto& slot = proj.expressions[kept.size() + i];
+            duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> args;
+            args.push_back(std::move(slot));
+            args.push_back(duckdb::make_uniq<duckdb::BoundConstantExpression>(
+              duckdb::Value::UBIGINT(reindex_pass->delta_file_base)));
+            duckdb::FunctionBinder function_binder{binder};
+            duckdb::ErrorData error;
+            slot = function_binder.BindScalarFunction(
+              duckdb::Identifier{DEFAULT_SCHEMA}, duckdb::Identifier{"+"},
+              std::move(args), error, true);
+            SDB_ASSERT(slot, error.Message());
+            break;
+          }
+        }
         kept_view_positions = std::move(kept);
       }
     } else {
@@ -1009,9 +1198,19 @@ duckdb::unique_ptr<duckdb::LogicalOperator> SereneDBCatalog::BindCreateIndex(
     resolved_table = &target.Cast<duckdb::TableCatalogEntry>();
   }
   // IndexBinder casts bind_data to TableScanBindData -- doesn't fit ours.
-  auto create_index_info =
-    duckdb::unique_ptr_cast<duckdb::CreateInfo, duckdb::CreateIndexInfo>(
-      std::move(stmt.info));
+  // The info travels on as a SereneDBCreateIndexInfo (reindex passes already
+  // are one; plain user creates upgrade here) so the bind captures below ride
+  // the statement to the plan hook.
+  auto create_index_info = [&] {
+    auto base =
+      duckdb::unique_ptr_cast<duckdb::CreateInfo, duckdb::CreateIndexInfo>(
+        std::move(stmt.info));
+    if (dynamic_cast<SereneDBCreateIndexInfo*>(base.get())) {
+      return duckdb::unique_ptr_cast<duckdb::CreateIndexInfo,
+                                     SereneDBCreateIndexInfo>(std::move(base));
+    }
+    return duckdb::make_uniq<SereneDBCreateIndexInfo>(std::move(*base));
+  }();
 
   // DuckDB defaults to "" or "ART"; PG defaults to "btree".
   {
@@ -1036,6 +1235,10 @@ duckdb::unique_ptr<duckdb::LogicalOperator> SereneDBCatalog::BindCreateIndex(
                         ERR_MSG("unrecognized parameter \"", option, "\""));
       }
     }
+  } else if (!create_index_info->options.empty()) {
+    THROW_SQL_ERROR(ERR_CODE(ERRCODE_INVALID_PARAMETER_VALUE),
+                    ERR_MSG("unrecognized parameter \"",
+                            create_index_info->options.begin()->first, "\""));
   }
 
   if (create_index_info->where_clause &&
@@ -1191,49 +1394,24 @@ duckdb::unique_ptr<duckdb::LogicalOperator> SereneDBCatalog::BindCreateIndex(
         [](const std::string& n) { return duckdb::Identifier{n}; }));
     create_index_info->SetSchema(target.ParentSchema().name);
     create_index_info->SetCatalog(target.ParentCatalog().GetName());
+
+    auto& planning = *create_index_info;
     if (view_fast_path) {
-      switch (view_fast_path->pk_spec) {
-        case catalog::PkSpec::DuckDBRowId:
-          create_index_info->options["_sdb_view_fast_path_pk"] =
-            duckdb::Value("duckdb_rowid");
-          break;
-        case catalog::PkSpec::FileIndexPlusDuckDBRowId:
-          create_index_info->options["_sdb_view_fast_path_pk"] =
-            duckdb::Value("file_index_plus_duckdb_rowid");
-          break;
-        default: {
-          SDB_ASSERT(vcols_opt,
-                     "view_fast_path set but vcols not populated -- the "
-                     "two are produced together in the leaf-rewrite block");
-          const auto& vcols = *vcols_opt;
-          if (vcols.size() == 1) {
-            create_index_info->options["_sdb_view_fast_path_pk"] =
-              duckdb::Value("file_row_number");
-          } else if (vcols.size() == 2) {
-            create_index_info->options["_sdb_view_fast_path_pk"] =
-              duckdb::Value("file_index_plus_row_number");
-          }
-          break;
-        }
+      if (!delta_pass) {
+        // A delta pass binds the view narrowed to its scan files, so ITS
+        // fast path claims a single-file pk -- the driver already put the
+        // REAL pk type on the statement; keep it.
+        planning.fast_path_pk_spec = view_fast_path->pk_spec;
+        planning.generated_pk_type = view_fast_path->GeneratedPkType();
       }
-      if (pinned_iceberg_snapshot_id != 0) {
-        create_index_info->options["_sdb_iceberg_snapshot_id"] =
-          duckdb::Value::BIGINT(pinned_iceberg_snapshot_id);
+      if (captured_manifest) {
+        planning.manifest =
+          std::make_shared<search::FileManifest>(std::move(*captured_manifest));
       }
     }
     if (kept_view_positions) {
-      duckdb::vector<duckdb::Value> kept_values;
-      kept_values.reserve(kept_view_positions->size());
-      for (auto p : *kept_view_positions) {
-        kept_values.emplace_back(duckdb::Value::UBIGINT(p));
-      }
-      create_index_info->options["_sdb_view_kept_positions"] =
-        duckdb::Value::LIST(duckdb::LogicalType::UBIGINT,
-                            std::move(kept_values));
+      planning.kept_positions = *kept_view_positions;
     }
-    // Remap col-ref bindings to (TableIndex(0), narrowed_position): the
-    // resolver matches LOGICAL_CREATE_INDEX exprs against TableIndex(0), and
-    // chunk positions follow kept_view_positions' (sorted) order.
     duckdb::IndexBinder index_binder(binder, binder.context, nullptr,
                                      create_index_info.get());
     // Remap col-ref bindings to (TableIndex(0), narrowed_position): the
@@ -1294,16 +1472,212 @@ duckdb::unique_ptr<duckdb::LogicalOperator> SereneDBCatalog::BindCreateIndex(
   return result;
 }
 
-duckdb::DatabaseSize SereneDBCatalog::GetDatabaseSize(
-  duckdb::ClientContext& context) {
-  // Facade tables hold no row data themselves -- it lives in the hidden store
-  // database. Report the store's size (the user never names the store).
+namespace {
+
+duckdb::optional_ptr<duckdb::TableCatalogEntry> ResolveStoreTableEntry(
+  duckdb::ClientContext& context, const catalog::Snapshot& snapshot,
+  const catalog::Table& table) {
+  auto schema = snapshot.GetObject<catalog::Schema>(table.GetParentId());
+  if (!schema) {
+    return nullptr;
+  }
+  auto database = snapshot.GetDatabase(schema->GetParentId());
+  if (!database) {
+    return nullptr;
+  }
+  auto store_name = catalog::StoreTableName(database->GetName(),
+                                            schema->GetName(), table.GetName());
+  duckdb::EntryLookupInfo lookup(
+    duckdb::CatalogType::TABLE_ENTRY,
+    duckdb::QualifiedName(duckdb::Identifier{catalog::kStoreDatabaseName},
+                          "main", duckdb::Identifier{store_name}));
+  auto entry = duckdb::Catalog::GetEntry(context, lookup,
+                                         duckdb::OnEntryNotFound::RETURN_NULL);
+  if (!entry) {
+    return nullptr;
+  }
+  return &entry->Cast<duckdb::TableCatalogEntry>();
+}
+
+}  // namespace
+
+RelationStorageSize StoreTableDataSize(duckdb::ClientContext& context,
+                                       const catalog::Snapshot& snapshot,
+                                       const catalog::Table& table) {
+  RelationStorageSize result;
+  if (table.GetEngine() != catalog::TableEngine::Transactional ||
+      table.Tombstoned()) {
+    return result;
+  }
+  auto entry = ResolveStoreTableEntry(context, snapshot, table);
+  if (!entry) {
+    return result;
+  }
+  auto& storage = entry->GetStorage();
+  duckdb::QueryContext query_context(context);
+  containers::FlatHashSet<duckdb::block_id_t> blocks;
+  int64_t transient_bytes = 0;
+  for (const auto& info : storage.GetColumnSegmentInfo(query_context)) {
+    if (info.persistent) {
+      blocks.insert(info.block_id);
+      blocks.insert(info.additional_blocks.begin(),
+                    info.additional_blocks.end());
+    } else {
+      transient_bytes += static_cast<int64_t>(info.segment_size);
+    }
+  }
+  const auto block_size =
+    storage.GetTableIOManager().GetBlockManagerForRowData().GetBlockSize();
+  result.persistent_blocks = static_cast<int64_t>(blocks.size());
+  result.bytes = result.persistent_blocks * static_cast<int64_t>(block_size) +
+                 transient_bytes;
+  return result;
+}
+
+int64_t StoreTableIndexBytes(duckdb::ClientContext& context,
+                             const catalog::Snapshot& snapshot,
+                             const catalog::Table& table) {
+  if (table.GetEngine() != catalog::TableEngine::Transactional ||
+      table.Tombstoned()) {
+    return 0;
+  }
+  auto entry = ResolveStoreTableEntry(context, snapshot, table);
+  if (!entry) {
+    return 0;
+  }
+  auto& info = *entry->GetStorage().GetDataTableInfo();
+  info.BindIndexes(context);
+  int64_t total = 0;
+  for (auto& index : info.GetIndexes().Indexes()) {
+    if (!index.IsBound()) {
+      continue;
+    }
+    total += static_cast<int64_t>(
+      index.Cast<duckdb::BoundIndex>().GetAllocationSize());
+  }
+  return total;
+}
+
+int64_t TableIndexesTotalBytes(duckdb::ClientContext& context,
+                               const catalog::Snapshot& snapshot,
+                               const catalog::Table& table) {
+  int64_t total = StoreTableIndexBytes(context, snapshot, table);
+  auto schema = snapshot.GetObject<catalog::Schema>(table.GetParentId());
+  if (!schema) {
+    return total;
+  }
+  for (const auto& rel :
+       snapshot.GetRelations(schema->GetParentId(), schema->GetName())) {
+    if (rel->GetType() != catalog::ObjectType::InvertedIndex) {
+      continue;
+    }
+    const auto& index = basics::downCast<const catalog::InvertedIndex>(*rel);
+    if (index.GetRelationId() == table.GetId()) {
+      total += InvertedIndexBytes(index);
+    }
+  }
+  return total;
+}
+
+int64_t SecondaryIndexBytes(duckdb::ClientContext& context,
+                            const catalog::Snapshot& snapshot,
+                            const catalog::SecondaryIndex& index) {
+  auto table = snapshot.GetObject<catalog::Table>(index.GetRelationId());
+  if (!table || table->GetEngine() != catalog::TableEngine::Transactional ||
+      table->Tombstoned()) {
+    return 0;
+  }
+  auto entry = ResolveStoreTableEntry(context, snapshot, *table);
+  if (!entry) {
+    return 0;
+  }
+  auto& info = *entry->GetStorage().GetDataTableInfo();
+  info.BindIndexes(context);
+  auto bound = info.GetIndexes().Find(
+    duckdb::Identifier{catalog::StoreIndexName(index.GetId())});
+  return bound ? static_cast<int64_t>(bound->GetAllocationSize()) : 0;
+}
+
+int64_t SearchTableBytes(const catalog::Table& table) {
+  if (table.GetEngine() != catalog::TableEngine::Search) {
+    return 0;
+  }
+  const auto& data = table.GetData();
+  if (!data) {
+    return 0;
+  }
+  auto reader = data->GetDirectoryReader();
+  if (!reader) {
+    return 0;
+  }
+  int64_t total = 0;
+  for (const auto& segment : reader.Meta().index_meta.segments) {
+    total += static_cast<int64_t>(segment.meta.byte_size);
+  }
+  return total;
+}
+
+int64_t InvertedIndexBytes(const catalog::InvertedIndex& index) {
+  const auto& data = index.GetData();
+  if (!data) {
+    return 0;
+  }
+  return static_cast<int64_t>(data->GetStats().indexSize);
+}
+
+duckdb::DatabaseSize DatabaseStorageSize(duckdb::ClientContext& context,
+                                         const catalog::Snapshot& snapshot,
+                                         ObjectId database_id,
+                                         std::string_view only_schema) {
+  duckdb::DatabaseSize result;
   auto store = duckdb::DatabaseManager::Get(context).GetDatabase(
     context, duckdb::Identifier{catalog::kStoreDatabaseName});
   if (store) {
-    return store->GetCatalog().GetDatabaseSize(context);
+    result.block_size = store->GetCatalog().GetDatabaseSize(context).block_size;
   }
-  return {};
+  int64_t bytes = 0;
+  int64_t blocks = 0;
+  for (const auto& schema : snapshot.GetSchemas(database_id)) {
+    if (!only_schema.empty() && schema->GetName() != only_schema) {
+      continue;
+    }
+    for (const auto& rel :
+         snapshot.GetRelations(database_id, schema->GetName())) {
+      switch (rel->GetType()) {
+        case catalog::ObjectType::Table: {
+          auto table = snapshot.GetObject<catalog::Table>(rel->GetId());
+          if (!table || table->Tombstoned()) {
+            break;
+          }
+          if (table->GetEngine() == catalog::TableEngine::Search) {
+            bytes += SearchTableBytes(*table);
+            break;
+          }
+          const auto data = StoreTableDataSize(context, snapshot, *table);
+          bytes += data.bytes + StoreTableIndexBytes(context, snapshot, *table);
+          blocks += data.persistent_blocks;
+        } break;
+        case catalog::ObjectType::InvertedIndex: {
+          if (auto index =
+                snapshot.GetObject<catalog::InvertedIndex>(rel->GetId())) {
+            bytes += InvertedIndexBytes(*index);
+          }
+        } break;
+        default:
+          break;
+      }
+    }
+  }
+  result.bytes = static_cast<duckdb::idx_t>(bytes);
+  result.total_blocks = static_cast<duckdb::idx_t>(blocks);
+  result.used_blocks = result.total_blocks;
+  return result;
+}
+
+duckdb::DatabaseSize SereneDBCatalog::GetDatabaseSize(
+  duckdb::ClientContext& context) {
+  auto snapshot = GetSereneDBContext(context).CatalogSnapshot();
+  return DatabaseStorageSize(context, *snapshot, _database_id);
 }
 
 }  // namespace sdb::connector

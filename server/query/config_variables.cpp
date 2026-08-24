@@ -427,12 +427,34 @@ constexpr std::pair<std::string_view, VariableDescription>
       },
     },
     {
+      "sdb_levenshtein_max_terms",
+      {
+        LogicalTypeId::INTEGER,
+        "The maximum number of dictionary terms a fuzzy predicate "
+        "(`ts_levenshtein`) expands to per index segment. Terms closest to the "
+        "query survive; the rest neither match nor contribute to scoring. "
+        "Higher values improve recall on wide expansions at the cost of "
+        "per-query work. 0 removes the cap, so every term within the edit "
+        "distance matches. Default 64.",
+        [] { return duckdb::Value::INTEGER(64); },
+        [](duckdb::ClientContext&, duckdb::SetScope, duckdb::Value& value) {
+          auto n = value.GetValue<int32_t>();
+          if (n < 0) {
+            THROW_SQL_ERROR(ERR_CODE(ERRCODE_INVALID_PARAMETER_VALUE),
+                            ERR_MSG("invalid value for parameter "
+                                    "\"sdb_levenshtein_max_terms\": \"",
+                                    value.ToString(), "\""));
+          }
+        },
+      },
+    },
+    {
       "sdb_disable_top_k_optimization",
       {
         LogicalTypeId::BOOLEAN,
-        "When true, the optimizer skips pulling `ORDER BY <scorer>(...) "
-        "DESC LIMIT k` into the inverted-index scan, so WAND (Block-Max "
-        "top-K) pruning never engages. Default: false (optimization on).",
+        "When true, the optimizer skips pulling `ORDER BY <scorer>(...) DESC "
+        "LIMIT k` into the inverted-index scan, so block-max score pruning "
+        "never engages. Default: false (optimization on).",
         [] { return duckdb::Value::BOOLEAN(false); },
         [](duckdb::ClientContext&, duckdb::SetScope, duckdb::Value&) {},
       },
@@ -441,11 +463,9 @@ constexpr std::pair<std::string_view, VariableDescription>
       kRowGroupSizeSetting,
       {
         LogicalTypeId::UINTEGER,
-        "Default column row-group size for INCLUDEd in newly created inverted "
-        "indexes. "
-        "Per-column (row_group_size = ...) and per-index WITH (row_group_size "
-        "= ...) override. Reads from existing indexes are unaffected. "
-        "Default: 122'880.",
+        "Default columnstore row-group size for newly created inverted "
+        "indexes. Per-index WITH (row_group_size = ...) overrides it. Reads "
+        "from existing indexes are unaffected. Default: 122'880.",
         [] { return duckdb::Value::UINTEGER(DEFAULT_ROW_GROUP_SIZE); },
         [](duckdb::ClientContext&, duckdb::SetScope, duckdb::Value& value) {
           const auto n = value.GetValue<uint32_t>();
@@ -459,27 +479,6 @@ constexpr std::pair<std::string_view, VariableDescription>
       },
     },
     {
-      kNormRowGroupSizeSetting,
-      {
-        LogicalTypeId::UINTEGER,
-        "Default column row-group size for norm columns of text-indexed fields "
-        "(Norm feature) in newly created inverted indexes. "
-        "Per-column (row_group_size = ...) and per-index WITH (row_group_size "
-        "= ...) override. Reads from existing indexes are unaffected. "
-        "Default: 122'880.",
-        [] { return duckdb::Value::UINTEGER(122'880); },
-        [](duckdb::ClientContext&, duckdb::SetScope, duckdb::Value& value) {
-          const auto n = value.GetValue<uint32_t>();
-          if (n == 0) {
-            THROW_SQL_ERROR(ERR_CODE(ERRCODE_INVALID_PARAMETER_VALUE),
-                            ERR_MSG("invalid value for parameter "
-                                    "\"norm_row_group_size\": \"",
-                                    value.ToString(), "\""));
-          }
-        },
-      },
-    },
-    {
       kRefreshIntervalSetting,
       {
         LogicalTypeId::UINTEGER,
@@ -487,6 +486,21 @@ constexpr std::pair<std::string_view, VariableDescription>
         "Per-index WITH (refresh_interval = ...) overrides. 0 disables the "
         "refresh task. Default: 1000.",
         [] { return duckdb::Value::UINTEGER(1000); },
+        [](duckdb::ClientContext&, duckdb::SetScope, duckdb::Value&) {},
+      },
+    },
+    {
+      kReindexIntervalSetting,
+      {
+        LogicalTypeId::UINTEGER,
+        "Periodic reindex interval (ms) for newly created VIEW-backed "
+        "inverted indexes: every tick runs the ordinary REINDEX road "
+        "(up_to_date / delta / rebuild) as the index owner. Per-index "
+        "WITH (reindex_interval = ...) overrides; ALTER INDEX SET "
+        "retunes a live loop. 0 disables the task. Hint-less iceberg "
+        "sources refresh from the background only when the GLOBAL "
+        "unsafe_enable_version_guessing is set. Default: 0.",
+        [] { return duckdb::Value::UINTEGER(0); },
         [](duckdb::ClientContext&, duckdb::SetScope, duckdb::Value&) {},
       },
     },

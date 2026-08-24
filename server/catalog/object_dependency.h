@@ -141,7 +141,7 @@ class DropEmitter {
       return;
     }
     auto obj = _lookup(view_id);
-    SDB_ASSERT(obj && obj->GetType() == ObjectType::PgSqlView);
+    SDB_ASSERT(obj && obj->GetType() == ObjectType::View);
     _plan.view_drops.emplace_back(obj->GetParentId(), view_id);
     _stack.push_back(view_id);
   }
@@ -151,7 +151,7 @@ class DropEmitter {
       return;
     }
     auto obj = _lookup(fn_id);
-    SDB_ASSERT(obj && obj->GetType() == ObjectType::PgSqlFunction);
+    SDB_ASSERT(obj && obj->GetType() == ObjectType::Function);
     _plan.function_drops.emplace_back(obj->GetParentId(), fn_id);
     _stack.push_back(fn_id);
   }
@@ -325,6 +325,7 @@ struct TableDependency : DependencyMixin<TableDependency, RelationDependency> {
 
 struct ViewDependency : DependencyMixin<ViewDependency, RelationDependency> {
   static constexpr std::array kEdges = {
+    Edge<ViewDependency>{&ViewDependency::indexes, CascadeVerb::AutoDrop},
     Edge<ViewDependency>{&ViewDependency::views, CascadeVerb::CascadeView},
     Edge<ViewDependency>{&ViewDependency::functions,
                          CascadeVerb::CascadeFunction},
@@ -416,8 +417,13 @@ struct SchemaDependency : DependencyMixin<SchemaDependency> {
 
 struct DatabaseDependency : DependencyMixin<DatabaseDependency> {
   containers::FlatHashSet<ObjectId> schemas;
+  // Foreign servers are database children, like PG (pg_foreign_server has no
+  // namespace column; DROP SCHEMA can never take a server down).
+  containers::FlatHashSet<ObjectId> foreign_servers;
   static constexpr std::array kEdges = {
     Edge<DatabaseDependency>{&DatabaseDependency::schemas,
+                             CascadeVerb::AutoDrop},
+    Edge<DatabaseDependency>{&DatabaseDependency::foreign_servers,
                              CascadeVerb::AutoDrop},
   };
 };
@@ -433,6 +439,10 @@ struct TokenizerDependency : DependencyMixin<TokenizerDependency> {
 struct RoleDependency : DependencyMixin<RoleDependency> {
   containers::FlatHashSet<ObjectId> referencing_objects;
   static constexpr std::array<Edge<RoleDependency>, 0> kEdges{};
+};
+
+struct ForeignServerDependency : DependencyMixin<ForeignServerDependency> {
+  static constexpr std::array<Edge<ForeignServerDependency>, 0> kEdges{};
 };
 
 inline DropPlan DropEmitter::ComputePlan() && {

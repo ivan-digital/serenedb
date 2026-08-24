@@ -66,6 +66,7 @@
 #include "catalog/column_expr.h"
 #include "catalog/database.h"
 #include "catalog/drop_task.h"
+#include "catalog/foreign_server.h"
 #include "catalog/function.h"
 #include "catalog/identifiers/object_id.h"
 #include "catalog/index.h"
@@ -135,6 +136,9 @@ template<ResolveType Type>
     THROW_SQL_ERROR(
       ERR_CODE(ERRCODE_DUPLICATE_OBJECT),
       ERR_MSG("text search dictionary \"", name, "\" already exists"));
+  } else if constexpr (Type == ResolveType::ForeignServer) {
+    THROW_SQL_ERROR(ERR_CODE(ERRCODE_DUPLICATE_OBJECT),
+                    ERR_MSG("server \"", name, "\" already exists"));
   } else {
     static_assert(Type == ResolveType::Role);
     THROW_SQL_ERROR(ERR_CODE(ERRCODE_DUPLICATE_OBJECT),
@@ -400,6 +404,10 @@ void Snapshot::RegisterObject(std::shared_ptr<T> object, ObjectId parent_id,
     AddToResolution<ResolveType::Tokenizer>(parent_id, object->GetId(),
                                             object->GetName(), replace);
     AddObjectDefinition<TokenizerDependency>(parent_id, object);
+  } else if constexpr (std::is_same_v<T, ForeignServer>) {
+    AddToResolution<ResolveType::ForeignServer>(parent_id, object->GetId(),
+                                                object->GetName(), replace);
+    AddObjectDefinition<ForeignServerDependency>(parent_id, object);
   } else if constexpr (std::is_same_v<T, PgSqlType>) {
     AddToResolution<ResolveType::Type>(parent_id, object->GetId(),
                                        object->GetName(), replace);
@@ -445,6 +453,9 @@ void Snapshot::UnregisterObject(std::shared_ptr<T> object, ObjectId parent_id,
   } else if constexpr (std::is_same_v<T, Tokenizer>) {
     RemoveFromResolution<ResolveType::Tokenizer>(parent_id, object->GetName(),
                                                  maybe_not_found);
+  } else if constexpr (std::is_same_v<T, ForeignServer>) {
+    RemoveFromResolution<ResolveType::ForeignServer>(
+      parent_id, object->GetName(), maybe_not_found);
   } else if constexpr (std::is_same_v<T, PgSqlType>) {
     RemoveFromResolution<ResolveType::Type>(parent_id, object->GetName(),
                                             maybe_not_found);
@@ -524,13 +535,13 @@ void Snapshot::ModifyTableDependencies(ObjectId schema_id, const Table& table,
       }
       for (const auto& ref : refs.functions) {
         ModifyDependency(
-          Resolve<ResolveType::Function, ObjectType::PgSqlFunction>(
+          Resolve<ResolveType::Function, ObjectType::Function>(
             database_id, schema_id, ref.catalog, ref.schema, ref.name),
           &PgSqlFunctionDependency::column_defaults, col.GetId(), action);
       }
       for (const auto& ref : refs.unbound_types) {
         ModifyDependency(
-          Resolve<ResolveType::Type, ObjectType::PgSqlType>(
+          Resolve<ResolveType::Type, ObjectType::Type>(
             database_id, schema_id, ref.catalog, ref.schema, ref.name),
           &PgSqlTypeDependency::column_defaults, col.GetId(), action);
       }
@@ -552,7 +563,7 @@ void Snapshot::ModifyTableDependencies(ObjectId schema_id, const Table& table,
     auto edge = c.GetId();
     for (const auto& ref : refs.functions) {
       ModifyDependency(
-        Resolve<ResolveType::Function, ObjectType::PgSqlFunction>(
+        Resolve<ResolveType::Function, ObjectType::Function>(
           database_id, schema_id, ref.catalog, ref.schema, ref.name),
         &PgSqlFunctionDependency::constraints, edge, action);
     }
@@ -562,7 +573,7 @@ void Snapshot::ModifyTableDependencies(ObjectId schema_id, const Table& table,
     }
     for (const auto& ref : refs.unbound_types) {
       ModifyDependency(
-        Resolve<ResolveType::Type, ObjectType::PgSqlType>(
+        Resolve<ResolveType::Type, ObjectType::Type>(
           database_id, schema_id, ref.catalog, ref.schema, ref.name),
         &PgSqlTypeDependency::constraints, edge, action);
     }
@@ -623,19 +634,19 @@ void Snapshot::ModifyViewDependencies(ObjectId schema_id, const PgSqlView& view,
   for (const auto& ref : refs.relations) {
     // Table or View -- both inherit RelationDependency.views.
     ModifyDependency(
-      Resolve<ResolveType::Relation, ObjectType::Table, ObjectType::PgSqlView>(
+      Resolve<ResolveType::Relation, ObjectType::Table, ObjectType::View>(
         database_id, schema_id, ref.catalog, ref.schema, ref.name),
       &RelationDependency::views, view_id, action);
   }
   for (const auto& ref : refs.functions) {
     ModifyDependency(
-      Resolve<ResolveType::Function, ObjectType::PgSqlFunction>(
+      Resolve<ResolveType::Function, ObjectType::Function>(
         database_id, schema_id, ref.catalog, ref.schema, ref.name),
       &PgSqlFunctionDependency::views, view_id, action);
   }
   for (const auto& ref : refs.unbound_types) {
     ModifyDependency(
-      Resolve<ResolveType::Type, ObjectType::PgSqlType>(
+      Resolve<ResolveType::Type, ObjectType::Type>(
         database_id, schema_id, ref.catalog, ref.schema, ref.name),
       &PgSqlTypeDependency::views, view_id, action);
   }
@@ -655,12 +666,12 @@ void Snapshot::ModifyFunctionDependencies(ObjectId schema_id,
   }
   for (const auto& ref : refs.relations) {
     ModifyDependency(
-      Resolve<ResolveType::Relation, ObjectType::Table, ObjectType::PgSqlView>(
+      Resolve<ResolveType::Relation, ObjectType::Table, ObjectType::View>(
         database_id, schema_id, ref.catalog, ref.schema, ref.name),
       &RelationDependency::functions, fn_id, action);
   }
   for (const auto& ref : refs.functions) {
-    auto target = Resolve<ResolveType::Function, ObjectType::PgSqlFunction>(
+    auto target = Resolve<ResolveType::Function, ObjectType::Function>(
       database_id, schema_id, ref.catalog, ref.schema, ref.name);
     if (target == fn_id) {
       continue;  // skip self
@@ -670,7 +681,7 @@ void Snapshot::ModifyFunctionDependencies(ObjectId schema_id,
   }
   for (const auto& ref : refs.unbound_types) {
     ModifyDependency(
-      Resolve<ResolveType::Type, ObjectType::PgSqlType>(
+      Resolve<ResolveType::Type, ObjectType::Type>(
         database_id, schema_id, ref.catalog, ref.schema, ref.name),
       &PgSqlTypeDependency::functions, fn_id, action);
   }
@@ -697,7 +708,7 @@ void Snapshot::ModifyInvertedIndexDependencies(const InvertedIndex& index,
       SDB_ASSERT(p);
       for (const auto& ref : ExtractRefs(*p, RefKinds::Functions).functions) {
         ModifyDependency(
-          Resolve<ResolveType::Function, ObjectType::PgSqlFunction>(
+          Resolve<ResolveType::Function, ObjectType::Function>(
             database_id, schema_id, ref.catalog, ref.schema, ref.name),
           &PgSqlFunctionDependency::indexes, index_id, action);
       }
@@ -774,6 +785,12 @@ void Snapshot::AddDependencies(ObjectId parent_id, const Object& obj) {
     case ObjectType::Tokenizer:
       GetDependencyForWrite<SchemaDependency>(parent_id)->tokenizers.insert(id);
       break;
+    case ObjectType::ForeignServer:
+      GetDependencyForWrite<DatabaseDependency>(parent_id)
+        ->foreign_servers.insert(id);
+      break;
+    case ObjectType::UserMapping:
+      break;
     case ObjectType::Table: {
       GetDependencyForWrite<SchemaDependency>(parent_id)->tables.insert(id);
       const auto& table = basics::downCast<Table>(obj);
@@ -789,17 +806,17 @@ void Snapshot::AddDependencies(ObjectId parent_id, const Object& obj) {
       }
       ModifyTableDependencies(parent_id, table, EdgeAction::Add);
     } break;
-    case ObjectType::PgSqlView:
+    case ObjectType::View:
       GetDependencyForWrite<SchemaDependency>(parent_id)->views.insert(id);
       ModifyViewDependencies(parent_id, basics::downCast<PgSqlView>(obj),
                              RefKinds::All, EdgeAction::Add);
       break;
-    case ObjectType::PgSqlFunction:
+    case ObjectType::Function:
       GetDependencyForWrite<SchemaDependency>(parent_id)->functions.insert(id);
       ModifyFunctionDependencies(
         parent_id, basics::downCast<PgSqlFunction>(obj), EdgeAction::Add);
       break;
-    case ObjectType::PgSqlType:
+    case ObjectType::Type:
       GetDependencyForWrite<SchemaDependency>(parent_id)->types.insert(id);
       break;
     case ObjectType::Sequence: {
@@ -1064,6 +1081,16 @@ std::vector<std::shared_ptr<Tokenizer>> Snapshot::GetTokenizers(
     .value_or(std::vector<std::shared_ptr<Tokenizer>>{});
 }
 
+std::vector<std::shared_ptr<ForeignServer>> Snapshot::GetForeignServers(
+  ObjectId db_id) const {
+  return _resolution_table.GetForeignServerIds(db_id) |
+         std::views::transform(
+           [&](ObjectId server_id) -> std::shared_ptr<ForeignServer> {
+             return GetObject<ForeignServer>(server_id);
+           }) |
+         std::ranges::to<std::vector>();
+}
+
 std::vector<std::shared_ptr<PgSqlType>> Snapshot::GetTypes(
   ObjectId db_id, std::string_view schema) const {
   return _resolution_table.ResolveObject<ResolveType::Schema>(db_id, schema)
@@ -1219,6 +1246,28 @@ std::shared_ptr<Tokenizer> Snapshot::GetTokenizer(const AccessContext& ax,
   return EnforceRead(ax, std::move(tok));
 }
 
+std::shared_ptr<ForeignServer> Snapshot::GetForeignServer(
+  ObjectId db_id, std::string_view name) const {
+  auto id =
+    _resolution_table.ResolveObject<ResolveType::ForeignServer>(db_id, name);
+  if (!id) {
+    return nullptr;
+  }
+  return GetObject<ForeignServer>(*id);
+}
+
+std::shared_ptr<ForeignServer> Snapshot::GetForeignServer(
+  std::string_view name) const {
+  // Server names are unique instance-wide (CreateForeignServer rejects a
+  // same-named server in any database), so the first match is the only match.
+  for (const auto& db : GetDatabases()) {
+    if (auto server = GetForeignServer(db->GetId(), name)) {
+      return server;
+    }
+  }
+  return nullptr;
+}
+
 std::shared_ptr<Table> Snapshot::GetTable(const AccessContext& ax,
                                           ObjectId db_id,
                                           std::string_view schema,
@@ -1312,12 +1361,12 @@ void Snapshot::ReplaceObject(ObjectId parent_id, std::string_view old_name,
       ModifyTableDependencies(parent_id, basics::downCast<Table>(*old_object),
                               EdgeAction::Delete);
       break;
-    case ObjectType::PgSqlView:
+    case ObjectType::View:
       ModifyViewDependencies(parent_id,
                              basics::downCast<PgSqlView>(*old_object),
                              RefKinds::All, EdgeAction::Delete);
       break;
-    case ObjectType::PgSqlFunction:
+    case ObjectType::Function:
       ModifyFunctionDependencies(parent_id,
                                  basics::downCast<PgSqlFunction>(*old_object),
                                  EdgeAction::Delete);
@@ -1342,12 +1391,12 @@ void Snapshot::ReplaceObject(ObjectId parent_id, std::string_view old_name,
       }
       ModifyTableDependencies(parent_id, table, EdgeAction::Add);
     } break;
-    case ObjectType::PgSqlView:
+    case ObjectType::View:
       ModifyViewDependencies(parent_id,
                              basics::downCast<PgSqlView>(*new_object),
                              RefKinds::All, EdgeAction::Add);
       break;
-    case ObjectType::PgSqlFunction:
+    case ObjectType::Function:
       ModifyFunctionDependencies(parent_id,
                                  basics::downCast<PgSqlFunction>(*new_object),
                                  EdgeAction::Add);
@@ -1455,7 +1504,7 @@ std::vector<PgDependEdge> Snapshot::CollectPgDependEdges(ObjectId db_id) const {
     auto ref = obj->GetId();
     switch (obj->GetType()) {
       case ObjectType::Table:
-      case ObjectType::PgSqlView:
+      case ObjectType::View:
         emit(ref, 0, DependClass::Relation, obj->GetParentId(), 0,
              DependClass::Namespace, DependType::Normal);
         break;
@@ -1465,11 +1514,11 @@ std::vector<PgDependEdge> Snapshot::CollectPgDependEdges(ObjectId db_id) const {
                DependClass::Namespace, DependType::Normal);
         }
         break;
-      case ObjectType::PgSqlFunction:
+      case ObjectType::Function:
         emit(ref, 0, DependClass::Proc, obj->GetParentId(), 0,
              DependClass::Namespace, DependType::Normal);
         break;
-      case ObjectType::PgSqlType:
+      case ObjectType::Type:
         emit(ref, 0, DependClass::Type, obj->GetParentId(), 0,
              DependClass::Namespace, DependType::Normal);
         break;
@@ -1482,7 +1531,7 @@ std::vector<PgDependEdge> Snapshot::CollectPgDependEdges(ObjectId db_id) const {
     }
     switch (obj->GetType()) {
       case ObjectType::Table:
-      case ObjectType::PgSqlView: {
+      case ObjectType::View: {
         const auto& rel = basics::downCast<const RelationDependency>(*dep);
         const Table* table = obj->GetType() == ObjectType::Table
                                ? &basics::downCast<const Table>(*obj)
@@ -1544,7 +1593,7 @@ std::vector<PgDependEdge> Snapshot::CollectPgDependEdges(ObjectId db_id) const {
           emit(view, 0, DependClass::Rewrite, ref, 0, DependClass::Relation,
                DependType::Normal);
         }
-        if (obj->GetType() == ObjectType::PgSqlView) {
+        if (obj->GetType() == ObjectType::View) {
           emit(ref, 0, DependClass::Rewrite, ref, 0, DependClass::Relation,
                DependType::Internal);
         }
@@ -1564,7 +1613,7 @@ std::vector<PgDependEdge> Snapshot::CollectPgDependEdges(ObjectId db_id) const {
                DependType::Normal);
         }
       } break;
-      case ObjectType::PgSqlType: {
+      case ObjectType::Type: {
         const auto& ty = basics::downCast<const PgSqlTypeDependency>(*dep);
         for (auto col : ty.column_types) {
           auto c = GetObject(col);
@@ -1587,7 +1636,7 @@ std::vector<PgDependEdge> Snapshot::CollectPgDependEdges(ObjectId db_id) const {
                DependType::Normal);
         }
       } break;
-      case ObjectType::PgSqlFunction: {
+      case ObjectType::Function: {
         const auto& fnd = basics::downCast<const PgSqlFunctionDependency>(*dep);
         for (auto fn : fnd.functions) {
           emit(fn, 0, DependClass::Proc, ref, 0, DependClass::Proc,
@@ -1709,10 +1758,10 @@ void Snapshot::CommitDropPlan(CatalogStore::WriteContext& ctx,
     }
   }
   for (const auto& [schema_id, view_id] : plan.view_drops) {
-    ctx.DropDefinition(schema_id, ObjectType::PgSqlView, view_id);
+    ctx.DropDefinition(schema_id, ObjectType::View, view_id);
   }
   for (const auto& [schema_id, fn_id] : plan.function_drops) {
-    ctx.DropDefinition(schema_id, ObjectType::PgSqlFunction, fn_id);
+    ctx.DropDefinition(schema_id, ObjectType::Function, fn_id);
   }
 }
 
@@ -1743,15 +1792,13 @@ void Snapshot::ApplyDropPlan(PendingDrops& pending_drops, ObjectId db_id,
     if (!idx) {
       continue;
     }
-    auto table_id = idx->GetRelationId();
-    auto table = GetObject<Table>(table_id);
-    if (!table) {
-      continue;
-    }
-    auto task =
-      CreateIndexDrop(pending_drops, db_id, table->GetParentId(), table_id, idx,
-                      /*is_root=*/true);
-    UnregisterObject(std::move(idx), table_id);
+    // The relation may be a table or a view (view-backed inverted indexes);
+    // the index itself carries both ids we need.
+    auto relation_id = idx->GetRelationId();
+    auto task = CreateIndexDrop(pending_drops, db_id, idx->GetParentId(),
+                                relation_id, idx,
+                                /*is_root=*/true);
+    UnregisterObject(std::move(idx), relation_id);
     DropTask::Schedule(std::move(task)).Detach();
   }
 }
@@ -1799,7 +1846,7 @@ void Snapshot::RemoveObjectDefinition(ObjectId parent_id, ObjectId id,
             basics::downCast<InvertedIndex>(index), id, EdgeAction::Delete);
         }
       } break;
-      case ObjectType::PgSqlFunction: {
+      case ObjectType::Function: {
         GetDependencyForWrite<SchemaDependency>(parent_id)->functions.erase(id);
         ModifyFunctionDependencies(
           parent_id, basics::downCast<PgSqlFunction>(*obj), EdgeAction::Delete);
@@ -1807,6 +1854,12 @@ void Snapshot::RemoveObjectDefinition(ObjectId parent_id, ObjectId id,
       case ObjectType::Tokenizer:
         GetDependencyForWrite<SchemaDependency>(parent_id)->tokenizers.erase(
           id);
+        break;
+      case ObjectType::ForeignServer:
+        GetDependencyForWrite<DatabaseDependency>(parent_id)
+          ->foreign_servers.erase(id);
+        break;
+      case ObjectType::UserMapping:
         break;
       case ObjectType::Table: {
         GetDependencyForWrite<SchemaDependency>(parent_id)->tables.erase(id);
@@ -1819,12 +1872,12 @@ void Snapshot::RemoveObjectDefinition(ObjectId parent_id, ObjectId id,
           _objects.erase(c.GetId());
         }
       } break;
-      case ObjectType::PgSqlView: {
+      case ObjectType::View: {
         GetDependencyForWrite<SchemaDependency>(parent_id)->views.erase(id);
         ModifyViewDependencies(parent_id, basics::downCast<PgSqlView>(*obj),
                                RefKinds::All, EdgeAction::Delete);
       } break;
-      case ObjectType::PgSqlType: {
+      case ObjectType::Type: {
         auto schema_deps = GetDependencyForWrite<SchemaDependency>(parent_id);
         SDB_ASSERT(schema_deps);
         schema_deps->types.erase(id);
@@ -1856,6 +1909,7 @@ void Snapshot::RemoveObjectDefinition(ObjectId parent_id, ObjectId id,
     case ObjectType::Database: {
       auto db_deps = GetDependency<DatabaseDependency>(id);
       drop_childs(db_deps->schemas);
+      drop_childs(db_deps->foreign_servers);
     } break;
     case ObjectType::Role:
       break;
@@ -1869,7 +1923,7 @@ void Snapshot::RemoveObjectDefinition(ObjectId parent_id, ObjectId id,
       drop_childs(schema_deps->tokenizers);
     } break;
     case ObjectType::Table:
-    case ObjectType::PgSqlView: {
+    case ObjectType::View: {
       auto relation_deps = GetDependency<RelationDependency>(id);
       if (obj->GetType() == ObjectType::Table) {
         const auto& table_deps =
@@ -1902,9 +1956,11 @@ void Snapshot::RemoveObjectDefinition(ObjectId parent_id, ObjectId id,
     case ObjectType::SecondaryIndex:
     case ObjectType::InvertedIndex:
       break;
-    case ObjectType::PgSqlFunction:
-    case ObjectType::PgSqlType:
+    case ObjectType::ForeignServer:
+    case ObjectType::Function:
+    case ObjectType::Type:
     case ObjectType::Tokenizer:
+    case ObjectType::UserMapping:
     case ObjectType::Sequence:
       break;
     case ObjectType::Invalid:
@@ -2010,6 +2066,14 @@ void Catalog::RegisterTokenizer(ObjectId database_id, ObjectId schema_id,
   absl::MutexLock lock{&_mutex};
   Apply(_snapshot, [&](auto& clone) {
     clone->RegisterObject(std::move(tokenizer), schema_id, false);
+  });
+}
+
+void Catalog::RegisterForeignServer(
+  ObjectId database_id, std::shared_ptr<ForeignServer> foreign_server) {
+  absl::MutexLock lock{&_mutex};
+  Apply(_snapshot, [&](auto& clone) {
+    clone->RegisterObject(std::move(foreign_server), database_id, false);
   });
 }
 
@@ -2209,7 +2273,7 @@ ResolvedIndexRelation ResolveIndexRelation(
       .relation_id = table.GetId(),
       .columns = table.Columns(),
     };
-  } else if (relation->GetType() == ObjectType::PgSqlView) {
+  } else if (relation->GetType() == ObjectType::View) {
     auto& view = basics::downCast<PgSqlView>(*relation);
     const auto& view_info = view.GetInfo();
     auto columns =
@@ -2498,7 +2562,7 @@ bool Catalog::CreateView(const AccessContext& ax, ObjectId database_id,
         .value_or(ObjectId{});
     if (existed_id.isSet()) {
       auto existing = _snapshot->GetObject<Object>(existed_id);
-      if (existing->GetType() != ObjectType::PgSqlView) {
+      if (existing->GetType() != ObjectType::View) {
         THROW_SQL_ERROR(ERR_CODE(ERRCODE_WRONG_OBJECT_TYPE),
                         ERR_MSG("\"", view->GetName(), "\" is not a view"));
       }
@@ -2529,13 +2593,13 @@ bool Catalog::CreateView(const AccessContext& ax, ObjectId database_id,
       auto bytes = catalog::SerializeObject(*view, stream);
       if (existed_id.isSet()) {
         _engine->Write([&](auto& ctx) {
-          ctx.PutDefinition(*schema_id, ObjectType::PgSqlView, view->GetId(),
+          ctx.PutDefinition(*schema_id, ObjectType::View, view->GetId(),
                             std::string_view{bytes});
         });
         return;
       }
-      _engine->CreateDefinition(*schema_id, ObjectType::PgSqlView,
-                                view->GetId(), bytes);
+      _engine->CreateDefinition(*schema_id, ObjectType::View, view->GetId(),
+                                bytes);
     },
     [&](auto clone) {
       if (!existed_id.isSet()) {
@@ -2645,12 +2709,12 @@ bool Catalog::CreateFunction(const AccessContext& ax, ObjectId database_id,
       auto bytes = catalog::SerializeObject(*function, stream);
       if (existed_id.isSet()) {
         _engine->Write([&](auto& ctx) {
-          ctx.PutDefinition(*schema_id, ObjectType::PgSqlFunction,
-                            function->GetId(), std::string_view{bytes});
+          ctx.PutDefinition(*schema_id, ObjectType::Function, function->GetId(),
+                            std::string_view{bytes});
         });
         return;
       }
-      _engine->CreateDefinition(*schema_id, ObjectType::PgSqlFunction,
+      _engine->CreateDefinition(*schema_id, ObjectType::Function,
                                 function->GetId(), bytes);
     },
     [&](auto clone) {
@@ -2933,6 +2997,72 @@ bool Catalog::CreateTokenizer(const AccessContext& ax, ObjectId database_id,
   return true;
 }
 
+bool Catalog::CreateForeignServer(const AccessContext& ax, ObjectId database_id,
+                                  std::shared_ptr<ForeignServer> foreign_server,
+                                  bool if_not_exists) {
+  absl::MutexLock lock{&_mutex};
+  // Servers are database children, like PG (no schema). Gated on CREATE on
+  // the database, same as CREATE SCHEMA -- PG gates on FDW USAGE instead, but
+  // serenedb has no foreign-data-wrapper catalog object to hang an ACL on.
+  RequireCreateOn(*_snapshot, ax.role, database_id);
+  if (!IsSupportedFdw(foreign_server->GetFdwName())) {
+    THROW_SQL_ERROR(
+      ERR_CODE(ERRCODE_FEATURE_NOT_SUPPORTED),
+      ERR_MSG("foreign-data wrapper \"", foreign_server->GetFdwName(),
+              "\" is not supported"),
+      ERR_HINT("Use one of: ", SupportedFdwList(), "."));
+  }
+  if (_snapshot->GetForeignServer(database_id, foreign_server->GetName())) {
+    if (if_not_exists) {
+      return false;
+    }
+    THROW_SQL_ERROR(
+      ERR_CODE(ERRCODE_DUPLICATE_OBJECT),
+      ERR_MSG("server \"", foreign_server->GetName(), "\" already exists"));
+  }
+  // Catalog names are per-database, but the live attachment alias is
+  // instance-global: a second same-named server would race the first for it
+  // (nondeterministic boot winner; DROP DATABASE detaching the other
+  // database's attachment). The attach cannot catch this -- it only collides
+  // while the first server's attachment is live, not when its remote is down.
+  for (const auto& db : _snapshot->GetDatabases()) {
+    // A database shares the alias namespace with foreign servers, so a server
+    // named after one would make DROP SERVER's detach tear the database down.
+    if (db->GetName() == foreign_server->GetName()) {
+      THROW_SQL_ERROR(
+        ERR_CODE(ERRCODE_DUPLICATE_OBJECT),
+        ERR_MSG("database \"", db->GetName(),
+                "\" already exists, so a server cannot take that name"),
+        ERR_HINT("Foreign server attachment names are instance-wide; "
+                 "choose a name not used by any database."));
+    }
+    if (db->GetId() != database_id &&
+        _snapshot->GetForeignServer(db->GetId(), foreign_server->GetName())) {
+      THROW_SQL_ERROR(
+        ERR_CODE(ERRCODE_DUPLICATE_OBJECT),
+        ERR_MSG("server \"", foreign_server->GetName(),
+                "\" already exists in database \"", db->GetName(), "\""),
+        ERR_HINT("Foreign server attachment names are instance-wide; "
+                 "choose a name not used by any database."));
+    }
+  }
+  foreign_server->SetParentId(database_id);
+
+  Apply(
+    _snapshot,
+    [&](std::shared_ptr<Snapshot>& clone) {
+      clone->RegisterObject(foreign_server, database_id, false);
+      duckdb::MemoryStream stream;
+      auto bytes = catalog::SerializeObject(*foreign_server, stream);
+      _engine->CreateDefinition(database_id, ObjectType::ForeignServer,
+                                foreign_server->GetId(), bytes);
+    },
+    [&](auto& clone) {
+      clone->UnregisterObject(foreign_server, database_id, true);
+    });
+  return true;
+}
+
 bool Catalog::CreateType(const AccessContext& ax, ObjectId database_id,
                          std::string_view schema,
                          std::shared_ptr<PgSqlType> type, bool if_not_exists) {
@@ -2960,8 +3090,8 @@ bool Catalog::CreateType(const AccessContext& ax, ObjectId database_id,
 
       duckdb::MemoryStream stream;
       auto bytes = catalog::SerializeObject(*type, stream);
-      _engine->CreateDefinition(*schema_id, ObjectType::PgSqlType,
-                                type->GetId(), bytes);
+      _engine->CreateDefinition(*schema_id, ObjectType::Type, type->GetId(),
+                                bytes);
     },
     [&](auto clone) { clone->UnregisterObject(type, *schema_id, true); });
   return true;
@@ -3145,7 +3275,7 @@ void Catalog::RenameRelation(const AccessContext& ax, ObjectId database_id,
                               new_name,
                               std::static_pointer_cast<Table>(object));
       return;
-    case ObjectType::PgSqlView:
+    case ObjectType::View:
       RenameObjectImpl<PgSqlView>(*schema_id, database->GetName(), schema, name,
                                   new_name,
                                   std::static_pointer_cast<PgSqlView>(object));
@@ -3385,7 +3515,7 @@ void Catalog::ChangeOwner(const AccessContext& ax, ObjectId database_id,
   }
 
   // Types live in their own per-schema namespace, separate from relations.
-  if (type == ObjectType::PgSqlType) {
+  if (type == ObjectType::Type) {
     auto schema_id =
       _snapshot->GetObjectId<ResolveType::Schema>(database_id, schema);
     if (!schema_id) {
@@ -3407,8 +3537,8 @@ void Catalog::ChangeOwner(const AccessContext& ax, ObjectId database_id,
       auto bytes = catalog::SerializeObject(*cloned, stream);
       clone->ReplaceObject<ResolveType::Type>(*schema_id, cloned->GetName(),
                                               cloned);
-      _engine->CreateDefinition(*schema_id, ObjectType::PgSqlType,
-                                cloned->GetId(), bytes);
+      _engine->CreateDefinition(*schema_id, ObjectType::Type, cloned->GetId(),
+                                bytes);
     });
     return;
   }
@@ -3475,6 +3605,16 @@ void Catalog::ChangeAcl(ObjectId database_id, std::string_view schema,
   ObjectId parent;
   if (type == ObjectType::Database) {
     obj = _snapshot->GetObject(database_id);
+  } else if (type == ObjectType::ForeignServer) {
+    // A foreign server is a database child with no schema; `name` is its name.
+    auto server_id =
+      _snapshot->GetObjectId<ResolveType::ForeignServer>(database_id, name);
+    if (!server_id) {
+      THROW_SQL_ERROR(ERR_CODE(ERRCODE_UNDEFINED_OBJECT),
+                      ERR_MSG("server \"", name, "\" does not exist"));
+    }
+    obj = _snapshot->GetObject(*server_id);
+    parent = database_id;
   } else if (type == ObjectType::Schema) {
     // For a schema target the schema's own name arrives in `name`; `schema` is
     // empty (it has no containing schema).
@@ -3496,10 +3636,10 @@ void Catalog::ChangeAcl(ObjectId database_id, std::string_view schema,
     // Functions and types live in their own per-schema namespaces; everything
     // else resolves in the relation namespace.
     std::optional<ObjectId> object_id;
-    if (type == ObjectType::PgSqlFunction) {
+    if (type == ObjectType::Function) {
       object_id =
         _snapshot->GetObjectId<ResolveType::Function>(*schema_id, name);
-    } else if (type == ObjectType::PgSqlType) {
+    } else if (type == ObjectType::Type) {
       object_id = _snapshot->GetObjectId<ResolveType::Type>(*schema_id, name);
     } else {
       object_id =
@@ -3547,10 +3687,17 @@ void Catalog::ChangeAcl(ObjectId database_id, std::string_view schema,
                                 bytes);
       return;
     }
-    if (type == ObjectType::PgSqlFunction) {
+    if (type == ObjectType::ForeignServer) {
+      clone->ReplaceObject<ResolveType::ForeignServer>(
+        parent, cloned->GetName(), cloned);
+      _engine->CreateDefinition(parent, ObjectType::ForeignServer,
+                                cloned->GetId(), bytes);
+      return;
+    }
+    if (type == ObjectType::Function) {
       clone->ReplaceObject<ResolveType::Function>(parent, cloned->GetName(),
                                                   cloned);
-    } else if (type == ObjectType::PgSqlType) {
+    } else if (type == ObjectType::Type) {
       clone->ReplaceObject<ResolveType::Type>(parent, cloned->GetName(),
                                               cloned);
     } else {
@@ -3630,6 +3777,14 @@ void Catalog::AlterInvertedIndexOptions(
   auto& index = basics::downCast<InvertedIndex>(*obj);
   auto options = index.GetOptions();
   mutate(options);
+  if (options.reindex_interval_ms) {
+    const auto relation = _snapshot->GetObject(index.GetRelationId());
+    if (!relation || relation->GetType() != ObjectType::View) {
+      THROW_SQL_ERROR(ERR_CODE(ERRCODE_INVALID_PARAMETER_VALUE),
+                      ERR_MSG("option \"reindex_interval\" only applies to "
+                              "view-backed inverted indexes"));
+    }
+  }
   auto updated = std::static_pointer_cast<InvertedIndex>(index.Clone());
   updated->ReplaceOptions(std::move(options));
 
@@ -3647,6 +3802,182 @@ void Catalog::AlterInvertedIndexOptions(
   if (const auto& storage = updated->GetData()) {
     storage->ApplyOptions(updated->GetOptions());
   }
+}
+
+namespace {
+
+duckdb::Value CommentValue(std::string_view comment) {
+  return comment.empty() ? duckdb::Value{} : duckdb::Value{comment};
+}
+
+}  // namespace
+
+void Catalog::SetObjectComment(const AccessContext& ax, ObjectId database_id,
+                               std::string_view schema, std::string_view name,
+                               ObjectType type, std::string_view comment,
+                               bool missing_ok) {
+  absl::MutexLock lock{&_mutex};
+  auto schema_id =
+    _snapshot->GetObjectId<ResolveType::Schema>(database_id, schema);
+  std::shared_ptr<Object> obj;
+  if (schema_id) {
+    std::optional<ObjectId> object_id;
+    if (type == ObjectType::Function) {
+      object_id =
+        _snapshot->GetObjectId<ResolveType::Function>(*schema_id, name);
+    } else if (type == ObjectType::Type) {
+      object_id = _snapshot->GetObjectId<ResolveType::Type>(*schema_id, name);
+    } else {
+      object_id =
+        _snapshot->GetObjectId<ResolveType::Relation>(*schema_id, name);
+    }
+    if (object_id) {
+      obj = _snapshot->GetObject(*object_id);
+    }
+  }
+  if (!obj) {
+    if (missing_ok) {
+      return;
+    }
+    switch (type) {
+      case ObjectType::Function:
+        THROW_SQL_ERROR(
+          ERR_CODE(ERRCODE_UNDEFINED_FUNCTION),
+          ERR_MSG("could not find a function named \"", name, "\""));
+      case ObjectType::Type:
+        THROW_SQL_ERROR(ERR_CODE(ERRCODE_UNDEFINED_OBJECT),
+                        ERR_MSG("type \"", name, "\" does not exist"));
+      default:
+        THROW_SQL_ERROR(ERR_CODE(ERRCODE_UNDEFINED_TABLE),
+                        ERR_MSG("relation \"", name, "\" does not exist"));
+    }
+  }
+  RequireObjectOwner(*_snapshot, ax.role, obj->GetId());
+  const bool matches =
+    IsIndex(type) ? IsIndex(obj->GetType()) : obj->GetType() == type;
+  if (!matches) {
+    std::string_view what = [&] {
+      switch (type) {
+        case ObjectType::View:
+          return "a view";
+        case ObjectType::Sequence:
+          return "a sequence";
+        default:
+          SDB_ASSERT(IsIndex(type));
+          return "an index";
+      }
+    }();
+    THROW_SQL_ERROR(ERR_CODE(ERRCODE_WRONG_OBJECT_TYPE),
+                    ERR_MSG("\"", name, "\" is not ", what));
+  }
+
+  std::shared_ptr<Object> updated;
+  ObjectId parent = *schema_id;
+  switch (obj->GetType()) {
+    case ObjectType::View: {
+      updated = obj->Clone();
+      basics::downCast<PgSqlView>(*updated).GetInfo().comment =
+        CommentValue(comment);
+    } break;
+    case ObjectType::Sequence: {
+      updated = basics::downCast<Sequence>(*obj).CloneWithComment(comment);
+    } break;
+    case ObjectType::SecondaryIndex:
+    case ObjectType::InvertedIndex: {
+      updated = obj->Clone();
+      auto& index = basics::downCast<Index>(*updated);
+      index.SetComment(comment);
+      parent = index.GetRelationId();
+    } break;
+    case ObjectType::Type: {
+      updated = obj->Clone();
+      basics::downCast<PgSqlType>(*updated).GetInfo().comment =
+        CommentValue(comment);
+    } break;
+    case ObjectType::Function: {
+      updated = obj->Clone();
+      basics::downCast<PgSqlFunction>(*updated).GetInfo().comment =
+        CommentValue(comment);
+    } break;
+    default:
+      SDB_UNREACHABLE();
+  }
+
+  Apply(_snapshot, [&](std::shared_ptr<Snapshot>& clone) {
+    if (type == ObjectType::Function) {
+      clone->ReplaceObject<ResolveType::Function>(*schema_id, name, updated);
+    } else if (type == ObjectType::Type) {
+      clone->ReplaceObject<ResolveType::Type>(*schema_id, name, updated);
+    } else {
+      clone->ReplaceObject<ResolveType::Relation>(*schema_id, name, updated);
+    }
+    duckdb::MemoryStream stream;
+    auto bytes = catalog::SerializeObject(*updated, stream);
+    _engine->Write([&](auto& ctx) {
+      ctx.PutDefinition(parent, updated->GetType(), updated->GetId(), bytes);
+    });
+  });
+}
+
+void Catalog::SetViewColumnComment(const AccessContext& ax,
+                                   ObjectId database_id,
+                                   std::string_view schema,
+                                   std::string_view name,
+                                   std::string_view column,
+                                   std::string_view comment, bool missing_ok) {
+  absl::MutexLock lock{&_mutex};
+  auto schema_id =
+    _snapshot->GetObjectId<ResolveType::Schema>(database_id, schema);
+  std::shared_ptr<Object> obj;
+  if (schema_id) {
+    if (auto object_id =
+          _snapshot->GetObjectId<ResolveType::Relation>(*schema_id, name)) {
+      obj = _snapshot->GetObject(*object_id);
+    }
+  }
+  if (!obj) {
+    if (missing_ok) {
+      return;
+    }
+    THROW_SQL_ERROR(ERR_CODE(ERRCODE_UNDEFINED_TABLE),
+                    ERR_MSG("relation \"", name, "\" does not exist"));
+  }
+  RequireObjectOwner(*_snapshot, ax.role, obj->GetId());
+  if (obj->GetType() != ObjectType::View) {
+    THROW_SQL_ERROR(ERR_CODE(ERRCODE_WRONG_OBJECT_TYPE),
+                    ERR_MSG("\"", name, "\" is not a view"));
+  }
+
+  auto updated = std::static_pointer_cast<PgSqlView>(obj->Clone());
+  auto& info = updated->GetInfo();
+  duckdb::Identifier resolved{column};
+  const auto name_it = absl::c_find(info.names, resolved);
+  if (name_it == info.names.end()) {
+    const auto alias_it = absl::c_find(info.aliases, resolved);
+    if (alias_it == info.aliases.end()) {
+      THROW_SQL_ERROR(ERR_CODE(ERRCODE_UNDEFINED_COLUMN),
+                      ERR_MSG("column \"", column, "\" of relation \"", name,
+                              "\" does not exist"));
+    }
+    const auto alias_index =
+      static_cast<size_t>(std::distance(info.aliases.begin(), alias_it));
+    SDB_ASSERT(alias_index < info.names.size());
+    resolved = info.names[alias_index];
+  }
+  if (comment.empty()) {
+    info.column_comments_map.erase(resolved);
+  } else {
+    info.column_comments_map[resolved] = duckdb::Value(std::string{comment});
+  }
+
+  Apply(_snapshot, [&](std::shared_ptr<Snapshot>& clone) {
+    clone->ReplaceObject<ResolveType::Relation>(*schema_id, name, updated);
+    duckdb::MemoryStream stream;
+    auto bytes = catalog::SerializeObject(*updated, stream);
+    _engine->Write([&](auto& ctx) {
+      ctx.PutDefinition(*schema_id, ObjectType::View, updated->GetId(), bytes);
+    });
+  });
 }
 
 void Catalog::ChangeTable(const AccessContext& ax, ObjectId database_id,
@@ -3742,7 +4073,8 @@ void Catalog::ChangeTable(const AccessContext& ax, ObjectId database_id,
             default_sql = new_col.expr->GetExpr().ToString();
           }
           ctx.AddStoreColumn(store_name, std::string{new_col.GetName()},
-                             new_col.type.ToString(), std::move(default_sql));
+                             new_col.type.ToString(), std::move(default_sql),
+                             new_col.compression);
         }
         if (renamed_columns) {
           // Mirrored index definitions embed column names;
@@ -3936,8 +4268,9 @@ bool Catalog::DropRole(const AccessContext& ax, std::string_view role,
   return true;
 }
 
-void Catalog::DropDatabase(const AccessContext& ax, std::string_view name,
-                           duckdb::shared_ptr<void> keep_alive) {
+std::vector<ForeignServerAttachment> Catalog::DropDatabase(
+  const AccessContext& ax, std::string_view name,
+  duckdb::shared_ptr<void> keep_alive) {
   absl::MutexLock lock{&_mutex};
   auto database_id =
     _snapshot->GetObjectId<ResolveType::Database>(id::kInstance, name);
@@ -3945,6 +4278,18 @@ void Catalog::DropDatabase(const AccessContext& ax, std::string_view name,
     THROW_SQL_ERROR(ERR_MSG("database \"", name, "\" does not exist"));
   }
   RequireObjectOwner(*_snapshot, ax.role, *database_id);
+
+  // Collected under the lock, atomic with the drop: the cascade removes the
+  // servers' catalog rows but not their instance-global DuckDB attachments. The
+  // attachment identity is captured here too, so the detach afterwards can only
+  // remove what this drop actually saw -- never an attachment a concurrent
+  // same-named CREATE SERVER put there in between.
+  std::vector<ForeignServerAttachment> detach_servers;
+  for (const auto& server : _snapshot->GetForeignServers(*database_id)) {
+    auto server_name = std::string{server->GetName()};
+    detach_servers.emplace_back(ForeignServerAttachment{
+      server_name, ForeignServerAttachmentId(server_name)});
+  }
 
   auto plan = _snapshot->ComputeDropPlan(*database_id);
 
@@ -3966,6 +4311,7 @@ void Catalog::DropDatabase(const AccessContext& ax, std::string_view name,
     SDB_IF_FAILURE("crash_on_drop") { return; }
     DropTask::Schedule(std::move(task)).Detach();
   });
+  return detach_servers;
 }
 
 bool Catalog::DropSchema(const AccessContext& ax, std::string_view database,
@@ -4404,13 +4750,13 @@ bool Catalog::DropView(const AccessContext& ax, std::string_view database,
     SDB_ASSERT(clone);
     auto object = clone->GetObject(*view_id);
     SDB_ASSERT(object);
-    if (object->GetType() != ObjectType::PgSqlView) {
+    if (object->GetType() != ObjectType::View) {
       ThrowWrongObjectType(name, "view", object->GetType());
     }
     auto view = basics::downCast<PgSqlView>(std::move(object));
 
     _engine->Write([&](auto& ctx) {
-      ctx.DropDefinition(*schema_id, ObjectType::PgSqlView, *view_id);
+      ctx.DropDefinition(*schema_id, ObjectType::View, *view_id);
       clone->CommitDropPlan(ctx, plan);
     });
     clone->UnregisterObject(std::move(view), *schema_id);
@@ -4525,13 +4871,13 @@ bool Catalog::DropType(const AccessContext& ax, std::string_view database,
     SDB_ASSERT(clone);
     auto object = clone->GetObject(*type_id);
     SDB_ASSERT(object);
-    if (object->GetType() != ObjectType::PgSqlType) {
+    if (object->GetType() != ObjectType::Type) {
       ThrowWrongObjectType(name, "type", object->GetType());
     }
     auto type = basics::downCast<PgSqlType>(std::move(object));
 
     _engine->Write([&](auto& ctx) {
-      ctx.DropDefinition(*schema_id, ObjectType::PgSqlType, *type_id);
+      ctx.DropDefinition(*schema_id, ObjectType::Type, *type_id);
       clone->CommitDropPlan(ctx, plan);
     });
     clone->UnregisterObject(std::move(type), *schema_id);
@@ -4583,7 +4929,7 @@ bool Catalog::DropFunction(const AccessContext& ax, std::string_view database,
     SDB_ASSERT(function);
 
     _engine->Write([&](auto& ctx) {
-      ctx.DropDefinition(*schema_id, ObjectType::PgSqlFunction, *function_id);
+      ctx.DropDefinition(*schema_id, ObjectType::Function, *function_id);
       clone->CommitDropPlan(ctx, plan);
     });
     clone->UnregisterObject(std::move(function), *schema_id);
@@ -4642,6 +4988,47 @@ bool Catalog::DropTokenizer(std::string_view database, std::string_view schema,
     });
 
     clone->UnregisterObject(std::move(tokenizer), *schema_id);
+    clone->ApplyDropPlan(_pending_drops, *database_id, plan);
+  });
+  return true;
+}
+
+bool Catalog::DropForeignServer(const AccessContext& ax,
+                                std::string_view database,
+                                std::string_view name, bool cascade,
+                                bool missing_ok) {
+  absl::MutexLock lock{&_mutex};
+
+  const auto database_id =
+    _snapshot->GetObjectId<ResolveType::Database>(id::kInstance, database);
+  const auto foreign_server_id =
+    database_id
+      ? _snapshot->GetObjectId<ResolveType::ForeignServer>(*database_id, name)
+      : std::nullopt;
+  if (!foreign_server_id) {
+    if (missing_ok) {
+      return false;
+    }
+    THROW_SQL_ERROR(ERR_CODE(ERRCODE_UNDEFINED_OBJECT),
+                    ERR_MSG("server \"", name, "\" does not exist"));
+  }
+  // PG semantics: only the server's owner (or a superuser) may drop it.
+  RequireObjectOwner(*_snapshot, ax.role, *foreign_server_id);
+
+  auto plan = _snapshot->ComputeDropPlan(*foreign_server_id);
+
+  Apply(_snapshot, [&](std::shared_ptr<Snapshot>& clone) {
+    SDB_ASSERT(clone);
+    auto foreign_server = clone->GetObject<ForeignServer>(*foreign_server_id);
+    SDB_ASSERT(foreign_server);
+
+    _engine->Write([&](auto& ctx) {
+      ctx.DropDefinition(*database_id, ObjectType::ForeignServer,
+                         *foreign_server_id);
+      clone->CommitDropPlan(ctx, plan);
+    });
+
+    clone->UnregisterObject(std::move(foreign_server), *database_id);
     clone->ApplyDropPlan(_pending_drops, *database_id, plan);
   });
   return true;
@@ -4775,6 +5162,7 @@ class OpenDatabase {
   void RegisterSchemas(ObjectId database_id);
   void RegisterFunctions(ObjectId database_id, ObjectId schema_id);
   void RegisterTokenizers(ObjectId database_id, ObjectId schema_id);
+  void RegisterForeignServers(ObjectId database_id);
   void RegisterViews(ObjectId database_id, ObjectId schema_id);
   // Sequences load in two passes: standalone before tables/views (so refs
   // to them resolve at the referrer's own registration), owned after
@@ -4855,6 +5243,7 @@ void OpenDatabase::AddDatabase(ObjectId database_id, std::string_view bytes) {
     ClearDeletedDefinitions(DeletedScope::Database);
   };
   RegisterSchemas(database_id);
+  RegisterForeignServers(database_id);
 }
 
 void OpenDatabase::RegisterDatabases() {
@@ -4890,7 +5279,7 @@ void OpenDatabase::RegisterSchemas(ObjectId database_id) {
 
 void OpenDatabase::RegisterFunctions(ObjectId db_id, ObjectId schema_id) {
   GetCatalogStore().VisitBoot(
-    schema_id, ObjectType::PgSqlFunction,
+    schema_id, ObjectType::Function,
     [&](CatalogStore::Key key, std::string_view bytes) {
       auto function = catalog::DeserializeObject<catalog::PgSqlFunction>(
         bytes, {
@@ -4924,9 +5313,27 @@ void OpenDatabase::RegisterTokenizers(ObjectId db_id, ObjectId schema_id) {
     });
 }
 
+// Foreign servers live flat under the database in the store (PG shape).
+void OpenDatabase::RegisterForeignServers(ObjectId db_id) {
+  GetCatalogStore().VisitBoot(
+    db_id, ObjectType::ForeignServer,
+    [&](CatalogStore::Key key, std::string_view bytes) {
+      auto foreign_server =
+        catalog::DeserializeObject<ForeignServer>(bytes, {
+                                                           .id = key.id,
+                                                           .database_id = db_id,
+                                                         });
+      if (!foreign_server) {
+        THROW_SQL_ERROR(ERR_MSG("Failed to read foreign server definition"));
+      }
+      _catalog.RegisterForeignServer(db_id, std::move(foreign_server));
+      return true;
+    });
+}
+
 void OpenDatabase::RegisterViews(ObjectId db_id, ObjectId schema_id) {
   GetCatalogStore().VisitBoot(
-    schema_id, ObjectType::PgSqlView,
+    schema_id, ObjectType::View,
     [&](CatalogStore::Key key, std::string_view bytes) {
       auto view_id = key.id;
       auto view = catalog::DeserializeObject<PgSqlView>(
@@ -4973,7 +5380,7 @@ void OpenDatabase::RegisterSequences(ObjectId db_id, ObjectId schema_id,
 
 void OpenDatabase::RegisterTypes(ObjectId db_id, ObjectId schema_id) {
   GetCatalogStore().VisitBoot(
-    schema_id, ObjectType::PgSqlType,
+    schema_id, ObjectType::Type,
     [&](CatalogStore::Key key, std::string_view bytes) {
       auto type =
         catalog::DeserializeObject<PgSqlType>(bytes, {
@@ -5194,6 +5601,24 @@ void InitCatalog() {
       if (result->HasError()) {
         SDB_FATAL(GENERAL, "Failed to attach database ", db->GetName(), ": ",
                   result->GetError());
+      }
+    }
+  }
+
+  // Re-attach persisted foreign servers (external DBs: clickhouse/postgres) so
+  // they survive restart, the same way the databases above do. Unlike a local
+  // database, a remote being unreachable must NOT abort startup -- warn and
+  // continue; the server stays defined and a later access will surface it.
+  {
+    auto snapshot = GetCatalog().GetCatalogSnapshot();
+    auto conn = sdb::DuckDBEngine::Instance().CreateConnection();
+    for (auto& db : snapshot->GetDatabases()) {
+      for (auto& server : snapshot->GetForeignServers(db->GetId())) {
+        auto res = RunForeignServerAttach(*conn, *server);
+        if (res.status == ForeignServerAttachResult::Status::Failed) {
+          SDB_WARN(GENERAL, "Failed to re-attach foreign server ",
+                   server->GetName(), ": ", res.error);
+        }
       }
     }
   }

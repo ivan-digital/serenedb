@@ -53,6 +53,7 @@
 #include "catalog/persistence/sequence.h"
 #include "catalog/persistence/table.h"
 #include "catalog/persistence/tokenizer.h"
+#include "connector/file_manifest.h"
 
 namespace sdb::catalog::persistence {
 namespace {
@@ -66,7 +67,7 @@ fs::path FixturePath(std::string_view name) {
 template<typename T>
 std::string Serialize(const T& value) {
   duckdb::MemoryStream stream;
-  duckdb::BinarySerializer serializer{stream};
+  duckdb::BinarySerializer serializer{stream, duckdb::VersionStorageOptions()};
   basics::WriteTuple(serializer, value);
   return std::string{reinterpret_cast<const char*>(stream.GetData()),
                      stream.GetPosition()};
@@ -109,6 +110,33 @@ void CheckFixture(std::string_view name, const T& sample) {
     << "deserialization of " << name << " is not byte-stable";
 }
 
+// The order-insensitive variant for types whose serialization is not byte
+// canonical (hash-map members): the recorded bytes must parse to the sample
+// (old files stay readable) and a round trip must preserve it.
+template<typename T>
+void CheckFixtureParsed(std::string_view name, const T& sample) {
+  const fs::path path = FixturePath(name);
+
+  if (std::getenv("SDB_REGEN_FIXTURES") != nullptr) {
+    const std::string bytes = Serialize(sample);
+    fs::create_directories(path.parent_path());
+    std::ofstream out{path, std::ios::binary | std::ios::trunc};
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    GTEST_SKIP() << "regenerated fixture " << path;
+  }
+
+  std::ifstream in{path, std::ios::binary};
+  ASSERT_TRUE(in.good()) << "missing fixture " << path
+                         << " (run with SDB_REGEN_FIXTURES=1)";
+  const std::string golden{std::istreambuf_iterator<char>{in},
+                           std::istreambuf_iterator<char>{}};
+
+  EXPECT_EQ(Deserialize<T>(golden), sample)
+    << "on-disk format for " << name << " changed";
+  EXPECT_EQ(Deserialize<T>(Serialize(sample)), sample)
+    << "round trip of " << name << " lost data";
+}
+
 TEST(CatalogPersistence, secondary_index) {
   // columns slot 2 is an expression sentinel (Column::kInvalidId); the
   // interleaving (column, expr, column) is the ART key order and must
@@ -127,6 +155,7 @@ TEST(CatalogPersistence, secondary_index) {
                        .pretty_printed = "a + b",
                      },
                    },
+                 .comment = "sk note",
                });
 }
 
@@ -138,6 +167,7 @@ TEST(CatalogPersistence, table) {
                                    {AclItem{.grantee = ObjectId{7},
                                             .grantor = ObjectId{42},
                                             .privs = AclMode::Select}}});
+  col_a.compression = duckdb::CompressionType::COMPRESSION_ZSTD;
   CheckFixture(
     "table.bin",
     TableData{
@@ -165,7 +195,6 @@ TEST(CatalogPersistence, tokenizer) {
                  .name = "tok",
                  .config = {},
                  .features = search::Features{},
-                 .norm_row_group_size = 7,
                  .perm = Permissions{ObjectId{42},
                                      {AclItem{.grantee = ObjectId{7},
                                               .grantor = ObjectId{42},
@@ -209,8 +238,6 @@ TEST(CatalogPersistence, entry_config_serialized) {
       .features = search::Features{},
       .ivf_config = std::nullopt,
       .synthetic_column = irs::field_limits::invalid(),
-      .row_group_size = 100,
-      .norm_row_group_size = 50,
     });
 }
 
@@ -234,8 +261,6 @@ TEST(CatalogPersistence, entry_config_serialized_ivf) {
           .compression = false,
         },
       .synthetic_column = irs::field_limits::invalid(),
-      .row_group_size = 100,
-      .norm_row_group_size = 50,
     });
 }
 
@@ -253,9 +278,9 @@ TEST(CatalogPersistence, inverted_index) {
                                .return_type = duckdb::LogicalType::DOUBLE,
                                .pretty_printed = "x + 1"},
         .field_id = 7}},
-      .entries = {{1, EntryConfigSerialized{.text_dictionary = ObjectId{5},
-                                            .row_group_size = 100}}},
+      .entries = {{1, EntryConfigSerialized{.text_dictionary = ObjectId{5}}}},
       .options = InvertedIndexOptions{.row_group_size = 1024},
+      .comment = "inv note",
     });
 }
 
@@ -296,6 +321,7 @@ TEST(CatalogPersistence, sequence_options) {
                                      {AclItem{.grantee = ObjectId{7},
                                               .grantor = ObjectId{42},
                                               .privs = AclMode::Usage}}},
+                 .comment = "seq note",
                });
 }
 
@@ -335,10 +361,10 @@ TEST(CatalogPersistence, role_data) {
 TEST(CatalogPersistence, inverted_index_options) {
   CheckFixture("inverted_index_options.bin", InvertedIndexOptions{
                                                .row_group_size = 1024,
-                                               .norm_row_group_size = 512,
                                                .refresh_interval_ms = 100,
                                                .compaction_interval_ms = 200,
                                                .cleanup_interval_step = 3,
+                                               .reindex_interval_ms = 400,
                                                .topk_scorer = std::nullopt,
                                              });
 }
@@ -356,6 +382,28 @@ TEST(CatalogPersistence, expression_data) {
 TEST(CatalogPersistence, scorer_options) {
   CheckFixture("scorer_options.bin",
                ScorerOptions{.params = ScorerOptions::Bm25{}});
+}
+
+// Not a catalog struct, but the same WriteTuple format: the view-index source
+// manifest embedded in the iresearch segment-meta payload (FileManifest
+// AppendTo/Parse go through the identical serializer). Its `entries` is a
+// hash map, so the serialized byte ORDER is not canonical (absl salts
+// iteration per container instance) -- the golden is checked SEMANTICALLY:
+// the recorded bytes must keep parsing to the expected values and a round
+// trip must preserve them; bytes are never compared.
+TEST(CatalogPersistence, file_manifest) {
+  CheckFixtureParsed("file_manifest.bin",
+                     search::FileManifest{
+                       .entries = {{0,
+                                    {.file_id = 0,
+                                     .path = "s3://bucket/data/a.parquet",
+                                     .etag = "\"abc123\""}},
+                                   {3,
+                                    {.file_id = 3,
+                                     .path = "/local/b.parquet",
+                                     .mtime_micros = 1721900000000000}}},
+                       .version = 7011998,
+                     });
 }
 
 }  // namespace

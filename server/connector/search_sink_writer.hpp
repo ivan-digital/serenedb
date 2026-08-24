@@ -56,7 +56,7 @@ class DataChunk;
 }  // namespace duckdb
 namespace sdb::connector {
 
-class SearchRemoveFilterBase;
+class SearchRemoveFilter;
 
 using TokenizerProvider =
   absl::AnyInvocable<catalog::ColumnTokenizer(irs::field_id)>;
@@ -117,23 +117,8 @@ inline EntryInfoProvider AllStoredEntryInfoProvider() {
 
 struct PkPolicy {
   bool index_term = true;
-  catalog::PkColumnKind column = catalog::PkColumnKind::I64;
+  catalog::PkColumnKind column = catalog::PkColumnKind::Has;
 };
-
-inline duckdb::LogicalType PkColumnType(catalog::PkColumnKind kind) {
-  switch (kind) {
-    case catalog::PkColumnKind::I64:
-      return duckdb::LogicalType::BIGINT;
-    case catalog::PkColumnKind::I64I64:
-      static const auto kType =
-        duckdb::LogicalType::STRUCT({{"hi", duckdb::LogicalType::BIGINT},
-                                     {"lo", duckdb::LogicalType::BIGINT}});
-      return kType;
-    case catalog::PkColumnKind::None:
-    case catalog::PkColumnKind::Unable:
-      return duckdb::LogicalType::SQLNULL;
-  }
-}
 
 class SearchSinkInsertBaseImpl {
  public:
@@ -295,7 +280,7 @@ class SearchSinkDeleteBaseImpl {
 
  protected:
   irs::IndexWriter::Transaction& _trx;
-  std::shared_ptr<SearchRemoveFilterBase> _remove_filter;
+  std::shared_ptr<SearchRemoveFilter> _remove_filter;
 };
 
 class DuckDBSearchSinkInsertWriter final : public DuckDBSinkIndexWriter,

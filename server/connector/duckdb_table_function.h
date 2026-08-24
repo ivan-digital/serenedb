@@ -42,6 +42,7 @@
 #include "catalog/scorer_options.h"
 #include "catalog/table.h"
 #include "catalog/view.h"
+#include "connector/view_fast_path.h"
 
 namespace irs {
 
@@ -134,8 +135,8 @@ enum class TsDictTermUses : uint8_t {
 
 ENABLE_BITMASK_ENUM(TsDictTermUses);
 
-bool WandEnabled(const catalog::InvertedIndex* index,
-                 const std::optional<catalog::ScorerOptions>& scorer);
+bool ScorePruneEnabled(const catalog::InvertedIndex* index,
+                       const std::optional<catalog::ScorerOptions>& scorer);
 
 enum class ScanEntryKind : uint8_t {
   BaseTable,
@@ -176,7 +177,7 @@ struct SereneDBScanBindData : public duckdb::FunctionData {
   // a text score filter that IS a lower bound (`score > c` / `>= c`) is
   // dropped from the plan and enforced by this floor instead -- the emitted
   // scores are compacted with `score > floor`, the top-k collectors start at
-  // it, and it seeds the streaming WAND threshold. lowest() = no bound.
+  // it, and it seeds the streaming prune threshold. lowest() = no bound.
   float score_static_floor = std::numeric_limits<float>::lowest();
 
   // ORDER BY <covered .col column> LIMIT accepted via set_scan_order: segments
@@ -304,6 +305,7 @@ struct TableScanBindData final : public SereneDBScanBindData {
 
 struct ViewScanBindData final : public SereneDBScanBindData {
   std::shared_ptr<const catalog::PgSqlView> view;
+  std::optional<ViewFastPath> fast_path;
 
   ViewScanBindData() : SereneDBScanBindData(Kind::View) {}
 
@@ -332,6 +334,9 @@ inline bool IsSereneDBScan(const duckdb::LogicalGet& get) {
 uint32_t ReadBoundedIntSetting(duckdb::ClientContext& context,
                                std::string_view name, int32_t min_inclusive,
                                uint32_t default_value);
+
+std::optional<duckdb::LogicalType> GeneratedPkTypeOf(
+  const SereneDBScanBindData& bind);
 
 duckdb::TableFunction CreateIResearchScanFunction();
 

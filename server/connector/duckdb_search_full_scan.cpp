@@ -62,9 +62,9 @@
 #include <iresearch/search/terms_filter.hpp>
 #include <iresearch/search/vector_similarity_query.hpp>
 #include <iresearch/search/vector_similarity_scorer.hpp>
-#include <iresearch/utils/automaton_utils.hpp>
 #include <iresearch/utils/string.hpp>
 #include <mutex>
+#include <optional>
 #include <ranges>
 #include <span>
 #include <type_traits>
@@ -72,6 +72,7 @@
 #include "basics/assert.h"
 #include "basics/debugging.h"
 #include "basics/down_cast.h"
+#include "basics/system-compiler.h"
 #include "catalog/inverted_index.h"
 #include "catalog/scorer_options.h"
 #include "catalog/table_options.h"
@@ -84,7 +85,6 @@
 #include "connector/offsets_writer.hpp"
 #include "connector/search_pk_lookup.h"
 #include "iresearch/index/hit_batcher.hpp"
-#include "iresearch/index/pk_batch_helpers.hpp"
 #include "iresearch/index/table_filter_iterator.hpp"
 #include "pg/connection_context.h"
 #include "pg/errcodes.h"
@@ -117,7 +117,7 @@ struct IResearchScanLocalState : public duckdb::LocalTableFunctionState {
 };
 
 struct SegDocBufferedScanLocalState : public IResearchScanLocalState {
-  PrimaryKeyBatch pk_batch;
+  duckdb::Vector* pk_column = nullptr;
   std::shared_ptr<IndexSource> index_source;
   std::unique_ptr<HitBatcher> hit_batcher;
   // The scorer prepare phase ran (TopK / scored Stream dispatch).
@@ -160,7 +160,7 @@ struct TopKScanLocalState : public SegDocBufferedScanLocalState {
   std::span<irs::ScoreDoc> hit_slice;
   irs::score_t local_threshold = std::numeric_limits<irs::score_t>::lowest();
   irs::ColumnArgsFetcher score_fetcher;
-  using Collector = irs::NthPartitionScoreCollector;
+  using Collector = irs::LoserScoreCollector;
   std::variant<std::monostate, Collector> collector;
   std::span<const irs::ScoreDoc> top_hits;
   size_t emit_idx = 0;
@@ -358,16 +358,18 @@ void InitScanState(IResearchScanGlobalState& state,
   for (auto col_id : input.column_ids) {
     const auto proj = state.projected_columns.size();
     if (col_id == kColumnIdentifierGeneratedPk) {
-      if (!bind_data.IsSearchTableEntry()) {
+      // The generated PK materializes from the stored pk column like any
+      // stored column, typed by the same authority that declared it.
+      auto pk_type = GeneratedPkTypeOf(bind_data);
+      if (!pk_type) {
         THROW_SQL_ERROR(
           ERR_CODE(ERRCODE_FEATURE_NOT_SUPPORTED),
           ERR_MSG("projecting the rowid through an inverted-index scan is not "
                   "supported"));
       }
-      // Search table: the rowid IS the generated PK, materialized from `.col`.
       state.generated_pk_output_idx = proj;
       state.projected_columns.push_back(duckdb::DConstants::INVALID_INDEX);
-      state.projected_types.push_back(duckdb::LogicalType::ROW_TYPE);
+      state.projected_types.push_back(std::move(*pk_type));
     } else if (col_id == kColumnIdentifierTableOid) {
       state.tableoid_output_idx = proj;
       state.tableoid_value = bind_data.RelationId().id();
@@ -636,7 +638,7 @@ void BuildTableFilter(IResearchScanGlobalState& state,
   // Score-column filters, applied on the computed score vector (whatever
   // HandleScoreFilter left pushed: on top-k the collector-enforced conjuncts
   // were stripped; the floor was recorded on the bind data there). The
-  // dynamic TOP_N boundary's shared runtime bound is captured for WAND
+  // dynamic TOP_N boundary's shared runtime bound is captured for prune
   // seeding -- it may sit alone or AND-combined with other score predicates.
   const auto score_emit = bind_data.vector_scorer
                             ? bind_data.vector_scorer->score_emit
@@ -769,6 +771,14 @@ void DecodeExtractPath(const duckdb::ColumnIndex& column_index,
 // needed for the output or for a pushed filter.
 void ClassifyColumnstoreProjections(IResearchScanGlobalState& state,
                                     const SereneDBScanBindData& bind_data) {
+  if (state.generated_pk_output_idx != duckdb::DConstants::INVALID_INDEX) {
+    // The rowid materializes from the pk column like any stored column, on
+    // search tables and view-backed indexes alike (term_dict::kPKFieldId
+    // IS Column::kGeneratedPKId by definition).
+    state.cs_projections.emplace_back(
+      ColumnstoreProjection{.output_slot = state.generated_pk_output_idx,
+                            .column_id = catalog::term_dict::kPKFieldId});
+  }
   const auto in_output = [&](duckdb::idx_t proj) {
     return state.output_projection_ids.empty() ||
            absl::c_find(state.output_projection_ids, proj) !=
@@ -803,11 +813,6 @@ void ClassifyColumnstoreProjections(IResearchScanGlobalState& state,
         }
       }
       state.cs_projections.emplace_back(std::move(cp));
-    }
-    if (state.generated_pk_output_idx != duckdb::DConstants::INVALID_INDEX) {
-      state.cs_projections.emplace_back(ColumnstoreProjection{
-        .output_slot = state.generated_pk_output_idx,
-        .column_id = catalog::Column::kGeneratedPKId.id()});
     }
     return;
   }
@@ -864,20 +869,9 @@ void IResearchScanGetMetrics(duckdb::TableFunctionGetMetricsInput& input) {
     gstate.produced_rows.load(std::memory_order_relaxed);
 }
 
-void ApplyScoreEmit(const IResearchScanGlobalState& gstate, float* scores,
-                    duckdb::idx_t n) {
-  // Map in place at the emit boundary so the output vector sees the user-facing
-  // value. Text scores are already user-facing (no vector scorer).
-  if (gstate.vector_scorer == nullptr) {
-    return;
-  }
-  const auto emit = gstate.vector_scorer->score_emit;
-  if (emit == ScoreEmit::Identity) {
-    return;
-  }
-  for (duckdb::idx_t i = 0; i < n; ++i) {
-    scores[i] = ApplyScoreEmit(emit, scores[i]);
-  }
+ScoreEmit ScoreEmitOf(const IResearchScanGlobalState& gstate) noexcept {
+  return gstate.vector_scorer == nullptr ? ScoreEmit::Identity
+                                         : gstate.vector_scorer->score_emit;
 }
 
 void AccountAndWriteVirtualColumns(IResearchScanGlobalState& gstate,
@@ -895,10 +889,19 @@ void AccountAndWriteVirtualColumns(IResearchScanGlobalState& gstate,
   if (!gstate.ScanScore()) {
     return;
   }
-  // Scores arrive already mapped to the user-facing value (ApplyScoreEmit runs
-  // at the emit boundary) in the batcher's staged vector: reference it.
   SDB_ASSERT(scores != nullptr);
-  output.data[gstate.score_output_idx].Reference(*scores);
+  auto& score_out = output.data[gstate.score_output_idx];
+  const auto emit = ScoreEmitOf(gstate);
+  if (emit == ScoreEmit::Identity) {
+    score_out.Reference(*scores);
+    return;
+  }
+  SDB_ASSERT(score_out.GetVectorType() == duckdb::VectorType::FLAT_VECTOR);
+  const auto* raw = duckdb::FlatVector::GetData<float>(*scores);
+  auto* mapped = duckdb::FlatVector::GetDataMutable<float>(score_out);
+  for (duckdb::idx_t i = 0; i < num_rows; ++i) {
+    mapped[i] = ApplyScoreEmit(emit, raw[i]);
+  }
 }
 
 namespace {
@@ -910,6 +913,11 @@ const irs::Filter& MatchAllFilter() {
 
 uint32_t ReadRerankFactor(duckdb::ClientContext& context) {
   return ReadBoundedIntSetting(context, "sdb_rerank_factor", 0, 4);
+}
+
+size_t CollectorPoolSize(const IResearchScanGlobalState& g,
+                         const SereneDBScanBindData& bind) {
+  return g.topk.rerank_pool != 0 ? g.topk.rerank_pool : *bind.score_top_k;
 }
 
 void RerankHits(IResearchScanGlobalState& g, std::span<irs::ScoreDoc> hits) {
@@ -935,13 +943,13 @@ void RerankHits(IResearchScanGlobalState& g, std::span<irs::ScoreDoc> hits) {
 }
 
 // Current lower-bound score from the dynamic TOP_N boundary, or min() when it
-// is not yet initialized or is not a lower bound (text-only path: WAND scores
-// are strictly positive). Seeds the streaming WAND threshold; the exact
+// is not yet initialized or is not a lower bound (text-only path: scores
+// are strictly positive). Seeds the streaming prune threshold; the exact
 // boundary is still enforced by the HitBatcher score filter, so an over-loose
-// threshold only skips fewer blocks (never wrong). WAND pruning is strict
+// threshold only skips fewer blocks (never wrong). Score pruning is strict
 // (skips `block_max <= threshold`), so a `>=` boundary steps one ulp down --
 // docs scoring exactly the boundary are still needed for tie-breaking.
-irs::score_t CurrentWandThreshold(duckdb::DynamicFilterData& dyn) {
+irs::score_t CurrentPruneThreshold(duckdb::DynamicFilterData& dyn) {
   std::lock_guard<duckdb::mutex> guard(dyn.lock);
   if (!dyn.initialized.load(std::memory_order_relaxed) ||
       dyn.constant.IsNull() ||
@@ -1244,8 +1252,8 @@ duckdb::unique_ptr<duckdb::GlobalTableFunctionState> IResearchScanInitGlobal(
       // Static score floor (Lucene min_score): the collectors start at the
       // bound and enforce it -- the stripped filter's replacement
       // (HandleScoreFilter recorded the floor only where it is the
-      // collector's raw space) -- and WAND skips below-floor blocks from the
-      // first window.
+      // collector's raw space) -- and pruning skips below-floor blocks from
+      // the first window.
       state->topk.global_kth_score.store(state->score_static_floor,
                                          std::memory_order_relaxed);
     }
@@ -1256,13 +1264,13 @@ duckdb::unique_ptr<duckdb::GlobalTableFunctionState> IResearchScanInitGlobal(
         ReadRerankFactor(context) * static_cast<uint32_t>(*ss.score_top_k);
     }
   } else if (state->mode == ScanMode::Stream) {
-    // Streaming text-score WAND: a pushed dynamic TOP_N score boundary (score
-    // DESC TOP_N -- only a lower bound can seed block-max skipping) or a
-    // static score floor on a WAND-enabled text scorer lets the streaming
+    // Streaming text-score pruning: a pushed dynamic TOP_N score boundary
+    // (score DESC TOP_N -- only a lower bound can seed block-max skipping) or
+    // a static score floor on a prune-capable text scorer lets the streaming
     // DocIterator skip below-threshold blocks (its ScoreThresholdAttr is
     // seeded before each emit); the HitBatcher score filter still enforces
     // the exact boundary. Honors the same kill switch as the in-scan top-k
-    // rule (IResearchSetScanOrder): with it set, WAND must not engage
+    // rule (IResearchSetScanOrder): with it set, pruning must not engage
     // anywhere.
     duckdb::Value disable_topk;
     const bool topk_disabled =
@@ -1277,10 +1285,10 @@ duckdb::unique_ptr<duckdb::GlobalTableFunctionState> IResearchScanInitGlobal(
          duckdb::ExpressionType::COMPARE_GREATERTHANOREQUALTO);
     const bool static_bound =
       state->score_static_floor > std::numeric_limits<irs::score_t>::lowest();
-    state->wand_streaming =
+    state->score_prune_streaming =
       !topk_disabled && ss.text_scorer && state->ScanScore() &&
       (dynamic_bound || static_bound) &&
-      WandEnabled(bind_data.inverted_index.get(), ss.text_scorer);
+      ScorePruneEnabled(bind_data.inverted_index.get(), ss.text_scorer);
   }
 
   if (ss.scan_order &&
@@ -1500,7 +1508,7 @@ class MinMaxTermsIterator : public irs::TermIterator {
 
   irs::bytes_view value() const noexcept final { return _terms[_next - 1]; }
 
-  void read() final {}
+  const irs::PostingMeta& cookie() const noexcept final { SDB_UNREACHABLE(); }
 
   irs::DocIterator::ptr postings(irs::IndexFeatures /*features*/) const final {
     return irs::DocIterator::empty();
@@ -1529,7 +1537,7 @@ uint32_t NullFieldLiveCount(const irs::SubReader& seg, irs::field_id field,
       seg.live_docs_count() == seg.docs_count()) {
     return static_cast<uint32_t>(reader->docs_count());
   }
-  auto it = reader->iterator(irs::SeekMode::NORMAL);
+  auto it = reader->iterator();
   SDB_ASSERT(it);
   if (!it->next()) {
     return 0;
@@ -1627,9 +1635,7 @@ duckdb::unique_ptr<duckdb::LocalTableFunctionState> IResearchScanInitLocal(
     if (!gstate.vector_scorer) {
       lstate->local_threshold = std::numeric_limits<irs::score_t>::min();
     }
-    const size_t k =
-      gstate.topk.rerank_pool ? gstate.topk.rerank_pool : *bd.score_top_k;
-    lstate->hit_buf.resize(irs::BlockSize(k));
+    lstate->hit_buf.resize(CollectorPoolSize(gstate, bd));
     lstate->hit_slice = std::span<irs::ScoreDoc>{lstate->hit_buf};
     BuildOffsetsEntries(*lstate, input, bd);
     return lstate;
@@ -1872,32 +1878,33 @@ void CollectSegmentTopK(TopKScanLocalState& s, const irs::SubReader& seg,
   if (cls.segment_dead) {
     return;
   }
-  using C = irs::NthPartitionScoreCollector;
+  using C = irs::LoserScoreCollector;
   const auto& search = *g.scan;
   if (!std::holds_alternative<C>(s.collector)) {
-    const size_t k =
-      g.topk.rerank_pool ? g.topk.rerank_pool : *search.score_top_k;
-    s.collector.template emplace<C>(s.local_threshold, k, s.hit_slice);
+    s.collector.template emplace<C>(s.local_threshold, s.hit_slice);
   }
   auto& collector = std::get<C>(s.collector);
 
   s.score_fetcher.Clear();
   collector.SetSegment(seg_idx);
 
-  const auto seen_global =
-    g.topk.global_kth_score.load(std::memory_order_relaxed);
-  if (seen_global > s.local_threshold) {
-    s.local_threshold = seen_global;
-  }
+  // A hit below a k-th some worker already published cannot enter the query's
+  // top-k, so seed this segment with it. Routed through the collector's one
+  // raise rather than assigning `local_threshold` here: that is what keeps a
+  // later k-th -- taken over hits accepted under the older, lower threshold --
+  // from writing the threshold back down, which `SetScoreThreshold` asserts
+  // cannot happen.
+  collector.RaiseScoreThreshold(
+    g.topk.global_kth_score.load(std::memory_order_relaxed));
 
   const auto& seg_query = EnsureSegmentQuery(g, s, seg, seg_idx);
   const irs::StatsBuffer& stats =
     g.stats ? *g.stats : irs::StatsBuffer::Empty();
 
-  const bool wand_enabled =
-    WandEnabled(search.inverted_index.get(), search.text_scorer);
+  const bool score_prune =
+    ScorePruneEnabled(search.inverted_index.get(), search.text_scorer);
   irs::DocIterator::ptr it = seg.mask(seg_query.Execute(
-    {.wand = {.wand_enabled = wand_enabled},
+    {.score_prune = score_prune,
      .top_k_collect = search.vector_scorer.has_value() && cls.active.empty()},
     stats));
   // Filter the collected docs by the covered `.col` values, so top-k is
@@ -1996,11 +2003,11 @@ void StreamScanLocalState::StartSegment(duckdb::ClientContext& /*ctx*/,
   // The `.col`/score filters run inside the HitBatcher (RowGroup::Scan-style
   // filter+materialize), so the DocIterator streams unfiltered -- no
   // TableFilterDocIterator on this path. When a dynamic TOP_N score boundary is
-  // pushed on a WAND-enabled text scorer, run WAND so below-threshold blocks
-  // are skipped (PushHits seeds the threshold from the boundary before each
-  // emit).
+  // pushed on a prune-capable text scorer, run score pruning so
+  // below-threshold blocks are skipped (PushHits seeds the threshold from the
+  // boundary before each emit).
   streaming_doc =
-    seg.mask(seg_query.Execute({.wand = {.wand_enabled = g.wand_streaming}},
+    seg.mask(seg_query.Execute({.score_prune = g.score_prune_streaming},
                                g.stats ? *g.stats : irs::StatsBuffer::Empty()));
   if (g.needs_lookup && !PkColumnFor(*g.reader, seg_idx).second) {
     THROW_SQL_ERROR(
@@ -2114,15 +2121,15 @@ void StreamScanLocalState::PushHits(IResearchScanGlobalState& g) {
       return;
     }
     if (g.ScanScore()) {
-      if (g.wand_streaming) {
-        // Seed the WAND threshold from the static score floor and the dynamic
+      if (g.score_prune_streaming) {
+        // Seed the prune threshold from the static score floor and the dynamic
         // TOP_N boundary's current value; blocks that cannot beat it are
         // skipped this window.
         if (auto* t =
               irs::GetMutable<irs::ScoreThresholdAttr>(streaming_doc.get())) {
           auto v = g.score_static_floor;
           if (g.score_dynamic_filter) {
-            v = std::max(v, CurrentWandThreshold(*g.score_dynamic_filter));
+            v = std::max(v, CurrentPruneThreshold(*g.score_dynamic_filter));
           }
           t->value = v;
         }
@@ -2130,9 +2137,6 @@ void StreamScanLocalState::PushHits(IResearchScanGlobalState& g) {
       const auto n = streaming_doc->EmitScoredDocs(
         hit_batcher->WindowHead(), hit_batcher->ScoreHead(), cursor + span,
         streaming_score_function, &score_fetcher, cursor);
-      // User-facing scores in the batcher: the score-column filter (applied on
-      // _scores in EmitFiltered) and the output vector both see the one value.
-      ApplyScoreEmit(g, hit_batcher->ScoreHead(), n);
       hit_batcher->CommitWindow(n);
     } else {
       const auto n = streaming_doc->EmitDocs(hit_batcher->WindowHead(), cursor,
@@ -2258,10 +2262,7 @@ duckdb::idx_t EmitReadyBatch(duckdb::ClientContext& ctx,
                         g.projected_types, g.scan->column_ids,
                         const_cast<duckdb::TableFilterSet*>(g.pushed_filters));
     }
-    if (l.pk_batch.kind == PrimaryKeyBatch::Kind::None) {
-      l.pk_batch.kind = l.index_source->PkKind();
-    }
-    l.pk_batch.Reset();
+    l.pk_column = nullptr;
   }
   const auto batch = l.hit_batcher->Emit(output);
   if (batch.pk != nullptr) {
@@ -2269,7 +2270,7 @@ duckdb::idx_t EmitReadyBatch(duckdb::ClientContext& ctx,
       THROW_SQL_ERROR(ERR_MSG("intentional debug error"));
     }
     batch.pk->Flatten(batch.count);
-    AppendPrimaryKeysFromVector(l.pk_batch, *batch.pk, batch.count);
+    l.pk_column = batch.pk;
   }
   const HitsChunk view{
     .docs = batch.docs,
@@ -2291,10 +2292,10 @@ duckdb::idx_t FinalizeBatch(duckdb::ClientContext& ctx,
     return collected;
   }
   SDB_ASSERT(l.index_source);
-  SDB_ASSERT(l.pk_batch.Size() == collected);
+  SDB_ASSERT(l.pk_column);
   // Returns the survivor count: the lookup applies pushed lookup-column filters
   // natively and compacts to survivors (== collected when no lookup filter).
-  return l.index_source->Materialize(ctx, l.pk_batch, 0, collected, output);
+  return l.index_source->Materialize(ctx, *l.pk_column, collected, output);
 }
 
 bool EmitBufferedScoreDocs(duckdb::ClientContext& ctx,
@@ -2361,12 +2362,6 @@ bool EmitBufferedScoreDocs(duckdb::ClientContext& ctx,
         }
         ++n;
         ++current_idx;
-      }
-      // Map the collector's raw scores to the user-facing value in the batcher,
-      // symmetric with the streaming path (AccountAndWriteVirtualColumns copies
-      // them straight out).
-      if (out_scores != nullptr) {
-        ApplyScoreEmit(g, out_scores, n);
       }
       batcher.CommitWindow(n);
     }
@@ -2528,7 +2523,7 @@ irs::TermIterator::ptr TsDictLocalState::MakeTermSource(
       }
       terms[count++] = max;
     } else {
-      auto it = reader.iterator(irs::SeekMode::RandomOnly);
+      auto it = reader.iterator();
       const auto pin = [&](irs::bytes_view term) {
         if (!it->seek(term) ||
             WhereLiveDocs(*it, *_seg, *where_query, false, _cf) == 0) {
@@ -2546,7 +2541,7 @@ irs::TermIterator::ptr TsDictLocalState::MakeTermSource(
       return irs::memory::make_managed<MinMaxTermsIterator>(terms, count);
     }
   }
-  return reader.iterator(irs::SeekMode::NORMAL);
+  return reader.iterator();
 }
 
 bool TsDictLocalState::NextField() {
@@ -2580,7 +2575,7 @@ struct TsDictEmitContext {
   float* score_data;
   duckdb::Vector* term_vec;
   duckdb::Vector* raw_vec;
-  const irs::TermMeta* meta;
+  bool needs_meta;
   const irs::TermBoost* boost;
   const irs::SubReader* seg;
   TsDictLocalState::CountMode count_mode;
@@ -2608,7 +2603,7 @@ struct TsDictEmitter {
       ctx.count_data[row] = static_cast<int32_t>(docs);
     }
     if (ctx.freq_data) {
-      ctx.freq_data[row] = static_cast<int64_t>(ctx.meta->freq);
+      ctx.freq_data[row] = static_cast<int64_t>(meta->freq);
     }
     if (ctx.score_data) {
       ctx.score_data[row] = ctx.boost ? ctx.boost->value : irs::kNoBoost;
@@ -2620,7 +2615,7 @@ struct TsDictEmitter {
     using Mode = TsDictLocalState::CountMode;
     switch (ctx.count_mode) {
       case Mode::Meta:
-        return ctx.meta ? ctx.meta->docs_count : 1;
+        return meta ? meta->docs_count : 1;
       case Mode::Masked:
         return MaskedLiveDocs(it, *ctx.seg, ctx.count_data, ctx.cf);
       case Mode::Where:
@@ -2631,9 +2626,7 @@ struct TsDictEmitter {
   }
 
   void OnTerm(irs::TermIterator& it) {
-    if (ctx.meta) {
-      it.read();
-    }
+    meta = ctx.needs_meta ? &it.cookie() : nullptr;
     const auto live_docs = LiveDocs(it);
     if (live_docs != 0) {
       Emit(it.value(), live_docs);
@@ -2641,6 +2634,7 @@ struct TsDictEmitter {
   }
 
   TsDictEmitContext ctx;
+  const irs::PostingMeta* meta = nullptr;
 };
 
 }  // namespace
@@ -2675,14 +2669,6 @@ duckdb::idx_t TsDictLocalState::EmitField(duckdb::DataChunk& output,
 
   duckdb::idx_t n = 0;
   if (_cursor && field_capacity != 0) {
-    const auto* meta = [&]() -> const irs::TermMeta* {
-      if (!count_data && !freq_data) {
-        return nullptr;
-      }
-      const auto* meta = irs::get<irs::TermMeta>(*_cursor);
-      SDB_ENSURE(meta, "ts_dict: term iterator has no term_meta");
-      return meta;
-    }();
     TsDictEmitter emitter{TsDictEmitContext{
       .term_data = term_data,
       .raw_data = raw_data,
@@ -2691,7 +2677,7 @@ duckdb::idx_t TsDictLocalState::EmitField(duckdb::DataChunk& output,
       .score_data = score_data,
       .term_vec = term_vec,
       .raw_vec = raw_vec,
-      .meta = meta,
+      .needs_meta = count_data != nullptr || freq_data != nullptr,
       .boost = score_data ? irs::get<irs::TermBoost>(*_cursor) : nullptr,
       .seg = _seg,
       .count_mode = _cursor_mode,
