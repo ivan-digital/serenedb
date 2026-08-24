@@ -22,14 +22,20 @@ bison*)
 	if test "${MAJOR_VER}" -ge "3"; then
 		TOOL_OPTS="--warnings=deprecated,other,error=conflicts-sr,error=conflicts-rr"
 	fi
-	${TOOL} -d "${TOOL_OPTS}" -o "${OUTPUT}" "${INPUT}"
+	# Fail on the tool's own exit status. The output files are committed
+	# in-tree, so testing that they exist passes even when the tool never
+	# ran -- and the prepend below then stacks a second guard line onto the
+	# committed file, dirtying the checkout on every generate.
+	${TOOL} -d "${TOOL_OPTS}" -o "${OUTPUT}" "${INPUT}" || exit 1
 	test -f "${PREFIX}.hpp" || exit 1
 	test -f "${PREFIX}.cpp" || exit 1
-	echo "/* clang-format off */" | cat - "${PREFIX}.hpp" >"${PREFIX}.tmp"
-	cp "${PREFIX}.tmp" "${PREFIX}.hpp"
+	if test "$(head -n 1 "${PREFIX}.hpp")" != "/* clang-format off */"; then
+		echo "/* clang-format off */" | cat - "${PREFIX}.hpp" >"${PREFIX}.tmp"
+		cp "${PREFIX}.tmp" "${PREFIX}.hpp"
+	fi
 	;;
 flex*)
-	${TOOL} -L -o "${OUTPUT}" "${INPUT}"
+	${TOOL} -L -o "${OUTPUT}" "${INPUT}" || exit 1
 	test -f "${PREFIX}.cpp" || exit 1
 	;;
 *)
@@ -38,6 +44,10 @@ flex*)
 	;;
 esac
 
-echo "/* clang-format off */" | cat - "${PREFIX}.cpp" | sed 's/[[:space:]]*$//' >"${PREFIX}.tmp"
+if test "$(head -n 1 "${PREFIX}.cpp")" = "/* clang-format off */"; then
+	sed 's/[[:space:]]*$//' "${PREFIX}.cpp" >"${PREFIX}.tmp"
+else
+	echo "/* clang-format off */" | cat - "${PREFIX}.cpp" | sed 's/[[:space:]]*$//' >"${PREFIX}.tmp"
+fi
 # ensure file ends with exactly one newline
 printf '%s\n' "$(cat "${PREFIX}.tmp")" >"${PREFIX}.cpp"
