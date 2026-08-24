@@ -753,9 +753,14 @@ add_subdirectory(libxml2-cmake)
 ## Azure SDK (monolithic build)
 ################################################################################
 
-sdb_update_module(${GIT_EXECUTABLE} "azure-sdk-for-cpp" ${CMAKE_CURRENT_SOURCE_DIR} "README.md")
+# Consumed only by the azure duckdb extension, which the iresearch-only branch
+# excludes -- and its build wants the OpenSSL targets that branch never
+# creates, so an unguarded add_subdirectory failed the configure outright.
+if(NOT SDB_BUILD_IRESEARCH_ONLY)
+    sdb_update_module(${GIT_EXECUTABLE} "azure-sdk-for-cpp" ${CMAKE_CURRENT_SOURCE_DIR} "README.md")
 
-add_subdirectory(azure-cmake)
+    add_subdirectory(azure-cmake)
+endif()
 
 ################################################################################
 ## duckdb
